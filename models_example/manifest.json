@@ -1,0 +1,11 @@
+{
+  "name": "Qwen2.5-1.5B-Q4",
+  "ggufFile": "model.gguf",
+  "chatTemplate": "chatml",
+  "systemPrompt": "你是一个有用、诚实的AI助手。",
+  "contextSize": 2048,
+  "temperature": 0.8,
+  "topK": 40,
+  "topP": 0.9,
+  "maxTokens": 512
+}
