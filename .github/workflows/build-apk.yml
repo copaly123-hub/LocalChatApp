@@ -33,6 +33,9 @@ jobs:
 
       - name: Patch sources
         run: |
+          # K40 是 arm64-v8a；32 位 llamafile 缺 vld1_f16，砍掉
+          sed -i 's/abiFilters "arm64-v8a", "armeabi-v7a"/abiFilters "arm64-v8a"/' app/build.gradle
+
           cat > app/src/main/jni/llama_compat.h <<'EOF'
           #pragma once
           #include "llama.h"
