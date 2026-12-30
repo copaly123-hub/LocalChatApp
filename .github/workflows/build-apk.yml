@@ -28,7 +28,7 @@ jobs:
 
       - name: Fetch llama.cpp
         run: |
-          git clone --depth 1 --branch b3326 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+          git clone --depth 1 --branch b10000 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
