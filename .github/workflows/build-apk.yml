@@ -30,9 +30,6 @@ jobs:
         run: |
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
-          echo "--- 架构/头文件确认 ---"
-          grep -ro 'qwen35' app/src/main/jni/llama.cpp/src/ | head -3 || echo "WARN: qwen35 字样未找到"
-          test -f app/src/main/jni/llama.cpp/include/llama.h && echo "OK: include/llama.h" || echo "WARN: 头文件路径有变"
 
       - name: Patch sources
         run: |
@@ -59,6 +56,25 @@ jobs:
           done
           python3 - <<'PY'
           import os
+
+          # ---- 1) JNI 适配 b9180 新 API ----
+          p = 'app/src/main/jni/llama_jni.cpp'
+          s = open(p).read()
+          s = s.replace('llama_load_model_from_file(', 'llama_model_load_from_file(')
+          s = s.replace('llama_free_model(', 'llama_model_free(')
+          s = s.replace('llama_new_context_with_model(', 'llama_init_from_model(')
+          s = s.replace('llama_tokenize(g_model,', 'llama_tokenize(vocab,')
+          s = s.replace('llama_token_to_piece(g_model,', 'llama_token_to_piece(vocab,')
+          s = s.replace('llama_token_is_eog(g_model,', 'llama_vocab_is_eog(vocab,')
+          needle = '    if (g_model == nullptr || g_ctx == nullptr) {\n        return env->NewStringUTF("[错误] 模型未加载");\n    }\n'
+          if 'const llama_vocab * vocab' not in s:
+              assert needle in s, 'nativeComplete 结构不符'
+              s = s.replace(needle, needle + '    const llama_vocab * vocab = llama_model_get_vocab(g_model);\n', 1)
+          assert 'llama_tokenize(vocab,' in s and 'llama_model_get_vocab(g_model)' in s, 'JNI 适配失败'
+          open(p, 'w').write(s)
+          print('JNI b9180 compat patched')
+
+          # ---- 2) Java lambda 变量必须为 final ----
           p = 'app/src/main/java/com/localchat/app/llm/ChatEngine.java'
           lines = open(p).read().splitlines(True)
           out = []
@@ -74,38 +90,37 @@ jobs:
           open(p, 'w').write(s)
           print('ChatEngine.java patched')
 
+          # ---- 3) CMake 开关与头文件路径 ----
           cands = ['app/src/main/jni/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt']
           cml = next((c for c in cands if os.path.isfile(c) and 'add_subdirectory' in open(c).read()), None)
           if cml is None:
               print('WARN: 未找到含 add_subdirectory 的 CMakeLists')
+          elif 'LOCALCHAT_B9180_PATCH' in open(cml).read():
+              print('CMakeLists 已打过补丁')
           else:
-              txt = open(cml).read()
-              if 'LOCALCHAT_B9180_PATCH' in txt:
-                  print('CMakeLists 已打过补丁')
-              else:
-                  ls = txt.splitlines(True)
-                  idx = next((i for i, x in enumerate(ls) if 'cmake_minimum_required' in x), -1)
-                  opts = [
-                      '# LOCALCHAT_B9180_PATCH',
-                      'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)',
-                      'set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
-                      'set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)',
-                      'set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
-                      'set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)',
-                      'set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
-                      'set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
-                      'include_directories(',
-                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/include',
-                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/include',
-                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/src',
-                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/common',
-                      ')',
-                      '',
-                  ]
-                  for k, line in enumerate(opts):
-                      ls.insert(idx + 1 + k, line + '\n')
-                  open(cml, 'w').writelines(ls)
-                  print('patched', cml)
+              ls = open(cml).read().splitlines(True)
+              idx = next((i for i, x in enumerate(ls) if 'cmake_minimum_required' in x), -1)
+              opts = [
+                  '# LOCALCHAT_B9180_PATCH',
+                  'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)',
+                  'set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+                  'set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)',
+                  'set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+                  'set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)',
+                  'set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+                  'set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+                  'include_directories(',
+                  '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/include',
+                  '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/include',
+                  '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/src',
+                  '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/common',
+                  ')',
+                  '',
+              ]
+              for k, line in enumerate(opts):
+                  ls.insert(idx + 1 + k, line + '\n')
+              open(cml, 'w').writelines(ls)
+              print('patched', cml)
           PY
 
       - name: Set up Gradle
@@ -128,7 +143,9 @@ jobs:
               raise SystemExit(0)
           lines = open("build.log", errors="ignore").read().splitlines()
           pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|fatal error|CMake Error|C/C\+\+:|ninja:|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|ProcessException|AAPT|Exception")
+          key = re.compile(r"error:|fatal error|ninja: build stopped|undefined reference|Execution failed|> Task .*FAILED|CMake Error|FAILURE:|What went wrong|unknown model architecture")
           hits = [(i, l) for i, l in enumerate(lines) if pat.search(l)]
+          keyhits = [(i, l) for i, l in hits if key.search(l)]
           keep = set()
           for i, _ in hits:
               for j in range(max(0, i - 3), min(len(lines), i + 4)):
@@ -137,7 +154,7 @@ jobs:
           esc = lambda s: s.replace("%", "%25").replace("\r", "%0D")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("## 编译失败 · 关键报错（含上下文）\n```\n" + out[:8000] + "\n```\n")
-          for i, l in hits[:40]:
+          for i, l in keyhits[:10]:
               print("::error::" + esc(l.strip()))
           PY
 
