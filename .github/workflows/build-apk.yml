@@ -144,11 +144,13 @@ jobs:
               s = open(p, errors='ignore').read()
               changed = []
 
-              # 1.1 埋点宏（只加一次）
-              if 'LocalChatNative' not in s:
-                  inc = ('#include <android/log.h>\n'
-                         '#define LCN(...) __android_log_print(ANDROID_LOG_DEBUG, '
-                         '"LocalChatNative", __VA_ARGS__)\n')
+              # 1.1 埋点宏（只加一次）：写私有文件，不依赖 liblog 链接
+              if '#define LCN' not in s:
+                  inc = ('#include <cstdio>\n'
+                         '#define LCN(...) do { '
+                         'FILE * _lf = fopen("/data/data/com.localchat.app/files/native.log", "a"); '
+                         'if (_lf) { fprintf(_lf, __VA_ARGS__); fprintf(_lf, "\\n"); fclose(_lf); } '
+                         '} while (0)\n')
                   m = re.search(r'#include\s*[<"]llama\.h[>"]', s)
                   if m:
                       s = s[:m.end()+1] + inc + s[m.end()+1:]
@@ -176,13 +178,20 @@ jobs:
               if s3 != s:
                   s = s3; changed.append('mmap off')
 
-              # 1.4 关键路径埋点
-              if 'LCN("load begin")' not in s:
-                  s = s.replace('llama_model_load_from_file(',
-                                'LCN("load begin"); llama_model_load_from_file(')
-              if 'LCN("ctx init")' not in s:
-                  s = s.replace('llama_init_from_model(',
-                                'LCN("ctx init"); llama_init_from_model(')
+              # 1.4 关键路径埋点：整行之前插独立语句，绝不塞进赋值表达式
+              if 'LCN("load begin")' not in s or 'LCN("ctx init")' not in s:
+                  out = []
+                  for l in s.splitlines(True):
+                      ind = l[:len(l) - len(l.lstrip())]
+                      if ('llama_model_load_from_file(' in l and '=' in l
+                              and '#define' not in l and 'LCN(' not in l):
+                          out.append(ind + 'LCN("load begin");\n')
+                      if ('llama_init_from_model(' in l and '=' in l
+                              and '#define' not in l and 'LCN(' not in l):
+                          out.append(ind + 'LCN("ctx init");\n')
+                      out.append(l)
+                  s = ''.join(out)
+                  changed.append('trace points')
 
               open(p, 'w').write(s)
               print('patched llama_jni.cpp:', ', '.join(changed) or 'nothing')
@@ -210,7 +219,7 @@ jobs:
           echo "--- 检查 n_ctx 是否写死 ---"
           grep -n "n_ctx *= *512" "$JNI" && echo "OK: n_ctx 已写死" || { echo "::error::n_ctx 未写死，APK 仍会黑屏"; exit 1; }
           echo "--- 检查埋点 ---"
-          grep -n "LocalChatNative" "$JNI" && echo "OK: 埋点已注入" || echo "WARN: 埋点缺失（不影响运行）"
+          grep -n "#define LCN" "$JNI" && echo "OK: 埋点已注入" || echo "WARN: 埋点缺失（不影响运行）"
           echo "--- 检查 ABI ---"
           grep -n "abiFilters" app/build.gradle || true
         # <<< END ADD
