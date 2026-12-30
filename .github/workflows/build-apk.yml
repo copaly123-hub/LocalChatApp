@@ -131,7 +131,7 @@ jobs:
           PY
 
       # >>> ADD-1 : 黑屏修复补丁（n_ctx 写死 512 + 关 mmap + JNI 埋点）
-      - name: Patch: n_ctx/mmap/log  (black-screen fix)
+      - name: 'Patch n_ctx/mmap/log (black-screen fix)'
         run: |
           python3 - <<'PY'
           import re, os
