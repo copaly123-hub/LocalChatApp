@@ -156,38 +156,28 @@ jobs:
                       s = s[:m.end()+1] + inc + s[m.end()+1:]
                       changed.append('log macro')
 
-              # 1.2 n_ctx / n_batch / n_threads 写死
-              s2 = re.sub(
-                  r'(llama_context_params\s+(\w+)\s*=\s*llama_context_default_params\(\)\s*;)',
-                  lambda mo: (mo.group(1) +
-                      '\n    %s.n_ctx = 512; %s.n_batch = 512; %s.n_threads = 4;'
-                      % (mo.group(2), mo.group(2), mo.group(2))),
-                  s, count=1)
-              if s2 != s:
-                  s = s2; changed.append('n_ctx=512')
-              else:
-                  print('WARN: 未匹配 ctx_params，请手动写死 n_ctx')
-
-              # 1.3 关 mmap + n_gpu_layers=0（两种参数名都覆盖）
-              s3 = re.sub(
-                  r'(llama_model_params\s+(\w+)\s*=\s*llama_model_default_params\(\)\s*;)',
-                  lambda mo: (mo.group(1) +
-                      '\n    %s.n_gpu_layers = 0;' % mo.group(2) +
-                      '\n    %s.use_mmap = false;' % mo.group(2)),
-                  s, count=1)
-              if s3 != s:
-                  s = s3; changed.append('mmap off')
+              # 1.2/1.3 直接覆盖源码已有的参数赋值
+              # 注意：在声明后插入会被后面的 cparams.n_ctx=(uint32_t)nCtx /
+              #       mparams.use_mmap=true 重新覆盖，所以必须改这些赋值本身
+              for fld, val in [('n_ctx','512'), ('n_batch','512'),
+                               ('n_threads','4'), ('n_threads_batch','4'),
+                               ('use_mmap','false'), ('n_gpu_layers','0')]:
+                  s_new = re.sub(r'(\.\s*' + fld + r'\s*=\s*)[^;]+;',
+                                 r'\g<1>' + val + ';', s)
+                  if s_new != s:
+                      s = s_new; changed.append(fld + '=' + val)
 
               # 1.4 关键路径埋点：整行之前插独立语句，绝不塞进赋值表达式
+              # 同时兼容 step5 替换前后的两种 API 名
               if 'LCN("load begin")' not in s or 'LCN("ctx init")' not in s:
                   out = []
                   for l in s.splitlines(True):
                       ind = l[:len(l) - len(l.lstrip())]
-                      if ('llama_model_load_from_file(' in l and '=' in l
-                              and '#define' not in l and 'LCN(' not in l):
+                      if (re.search(r'=\s*(llama_model_load_from_file|llama_load_model_from_file)\s*\(', l)
+                              and 'LCN(' not in l):
                           out.append(ind + 'LCN("load begin");\n')
-                      if ('llama_init_from_model(' in l and '=' in l
-                              and '#define' not in l and 'LCN(' not in l):
+                      if (re.search(r'=\s*(llama_init_from_model|llama_new_context_with_model)\s*\(', l)
+                              and 'LCN(' not in l):
                           out.append(ind + 'LCN("ctx init");\n')
                       out.append(l)
                   s = ''.join(out)
@@ -209,6 +199,32 @@ jobs:
                   t = t.replace('llama_load_model_from_file', 'llama_model_load_from_file')
                   open(pj, 'w').write(t)
                   print('patched ChatEngine.java (API 名对齐)')
+
+          # ---------- 3. MainActivity.java：导入挪出主线程（黑屏真凶） ----------
+          pm = 'app/src/main/java/com/localchat/app/ui/MainActivity.java'
+          if not os.path.isfile(pm):
+              print('WARN: 找不到', pm)
+          elif 'LOCALCHAT_IMPORT_THREAD_FIX' in open(pm, errors='ignore').read():
+              print('MainActivity.java 已打过补丁')
+          else:
+              u = open(pm, errors='ignore').read()
+              a = '        ModelImporter.importFromUri(this, uri, new ModelImporter.Callback() {'
+              b = ('        // LOCALCHAT_IMPORT_THREAD_FIX\n'
+                   '        new Thread(() -> ModelImporter.importFromUri(this, uri, new ModelImporter.Callback() {')
+              assert a in u, 'MainActivity doImport 开头结构不符'
+              u = u.replace(a, b, 1)
+              c = '        });\n    }\n\n    private void showModelList()'
+              d = '        })).start();\n    }\n\n    private void showModelList()'
+              assert c in u, 'MainActivity doImport 收尾结构不符'
+              u = u.replace(c, d, 1)
+              # 进度回调节流：3.3G / 64KB ≈ 5 万次，不节流会刷爆主线程
+              u = u.replace('    private ModelMeta currentModel;',
+                            '    private ModelMeta currentModel;\n    private volatile int lastPct = -1;', 1)
+              u = u.replace('runOnUiThread(() -> tvStatus.setText(stage + " " + percent + "%"));',
+                            'if (percent != lastPct) { lastPct = percent; '
+                            'runOnUiThread(() -> tvStatus.setText(stage + " " + percent + "%")); }', 1)
+              open(pm, 'w').write(u)
+              print('patched MainActivity.java (导入挪到后台线程 + 进度节流)')
           PY
 
       # >>> ADD-2 : 编译期断言（防 CI 静默产出仍会黑屏的 APK）
@@ -220,6 +236,9 @@ jobs:
           grep -n "n_ctx *= *512" "$JNI" && echo "OK: n_ctx 已写死" || { echo "::error::n_ctx 未写死，APK 仍会黑屏"; exit 1; }
           echo "--- 检查埋点 ---"
           grep -n "#define LCN" "$JNI" && echo "OK: 埋点已注入" || echo "WARN: 埋点缺失（不影响运行）"
+          echo "--- 检查导入线程修复 ---"
+          grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java \
+            && echo "OK: 导入已挪出主线程" || { echo "::error::导入仍在主线程，会黑屏"; exit 1; }
           echo "--- 检查 ABI ---"
           grep -n "abiFilters" app/build.gradle || true
         # <<< END ADD
