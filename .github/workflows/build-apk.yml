@@ -57,7 +57,6 @@ jobs:
           python3 - <<'PY'
           import os
 
-          # ---- 1) JNI 适配 b9180 新 API ----
           p = 'app/src/main/jni/llama_jni.cpp'
           s = open(p).read()
           s = s.replace('llama_load_model_from_file(', 'llama_model_load_from_file(')
@@ -74,7 +73,6 @@ jobs:
           open(p, 'w').write(s)
           print('JNI b9180 compat patched')
 
-          # ---- 2) Java lambda 变量必须为 final ----
           p = 'app/src/main/java/com/localchat/app/llm/ChatEngine.java'
           lines = open(p).read().splitlines(True)
           out = []
@@ -90,7 +88,6 @@ jobs:
           open(p, 'w').write(s)
           print('ChatEngine.java patched')
 
-          # ---- 3) CMake 开关与头文件路径 ----
           cands = ['app/src/main/jni/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt']
           cml = next((c for c in cands if os.path.isfile(c) and 'add_subdirectory' in open(c).read()), None)
           if cml is None:
@@ -102,7 +99,7 @@ jobs:
               idx = next((i for i, x in enumerate(ls) if 'cmake_minimum_required' in x), -1)
               opts = [
                   '# LOCALCHAT_B9180_PATCH',
-                  'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)',
+                  'set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)',
                   'set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
                   'set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)',
                   'set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
@@ -113,7 +110,6 @@ jobs:
                   '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/include',
                   '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/include',
                   '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/src',
-                  '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/common',
                   ')',
                   '',
               ]
