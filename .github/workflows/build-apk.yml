@@ -49,18 +49,18 @@ jobs:
           sed -i 's|#include "llama.h"|#include "llama.h"\n#include "llama_compat.h"|' app/src/main/jni/llama_jni.cpp
           python3 - <<'PY'
           p = 'app/src/main/java/com/localchat/app/llm/ChatEngine.java'
-          s = open(p).read()
-          old = '''                main.post(() -> {
-                    cb.onToken(out);
-                    cb.onDone(out);
-                });'''
-          new = '''                final String result = out;
-                main.post(() -> {
-                    cb.onToken(result);
-                    cb.onDone(result);
-                });'''
-          assert old in s, 'ChatEngine.java 结构与预期不符'
-          open(p, 'w').write(s.replace(old, new))
+          lines = open(p).read().splitlines(True)
+          out = []
+          for i, l in enumerate(lines):
+              if 'main.post(() -> {' in l and i + 2 < len(lines) and 'cb.onToken(out);' in lines[i + 1] and 'cb.onDone(out);' in lines[i + 2]:
+                  indent = l[:len(l) - len(l.lstrip())]
+                  out.append(indent + 'final String result = out;\n')
+              out.append(l)
+          s = ''.join(out)
+          s = s.replace('cb.onToken(out);', 'cb.onToken(result);')
+          s = s.replace('cb.onDone(out);', 'cb.onDone(result);')
+          assert 'final String result = out;' in s, 'ChatEngine.java 结构不符'
+          open(p, 'w').write(s)
           print('ChatEngine.java patched')
           PY
 
@@ -79,6 +79,9 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, re
+          if not os.path.exists('build.log'):
+              print('::error::build.log 不存在，失败发生在编译之前的步骤')
+              raise SystemExit(0)
           lines = open("build.log", errors="ignore").read().splitlines()
           pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|CMake Error|undefined reference|was not declared|Could not find|Could not resolve|Caused by:|Compilation failed|AAPT|Exception")
           hits = [(i, l) for i, l in enumerate(lines) if pat.search(l)]
@@ -100,6 +103,7 @@ jobs:
         with:
           name: build-log
           path: build.log
+          if-no-files-found: ignore
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
