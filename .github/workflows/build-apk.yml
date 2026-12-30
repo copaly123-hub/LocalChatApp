@@ -30,8 +30,9 @@ jobs:
         run: |
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
-          echo "--- 架构确认 ---"
-          grep -ro 'qwen35' app/src/main/jni/llama.cpp/src/ | head -5 || echo "WARN: qwen35 字样未找到"
+          echo "--- 架构/头文件确认 ---"
+          grep -ro 'qwen35' app/src/main/jni/llama.cpp/src/ | head -3 || echo "WARN: qwen35 字样未找到"
+          test -f app/src/main/jni/llama.cpp/include/llama.h && echo "OK: include/llama.h" || echo "WARN: 头文件路径有变"
 
       - name: Patch sources
         run: |
@@ -72,11 +73,37 @@ jobs:
           assert 'final String result = out;' in s, 'ChatEngine.java 结构不符'
           open(p, 'w').write(s)
           print('ChatEngine.java patched')
-          for cml in ['app/src/main/jni/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt']:
-              if os.path.isfile(cml) and 'LLAMA_BUILD_COMMON' not in open(cml).read():
-                  ls = open(cml).read().splitlines(True)
+
+          cands = ['app/src/main/jni/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt']
+          cml = next((c for c in cands if os.path.isfile(c) and 'add_subdirectory' in open(c).read()), None)
+          if cml is None:
+              print('WARN: 未找到含 add_subdirectory 的 CMakeLists')
+          else:
+              txt = open(cml).read()
+              if 'LOCALCHAT_B9180_PATCH' in txt:
+                  print('CMakeLists 已打过补丁')
+              else:
+                  ls = txt.splitlines(True)
                   idx = next((i for i, x in enumerate(ls) if 'cmake_minimum_required' in x), -1)
-                  ls.insert(idx + 1, 'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)\n')
+                  opts = [
+                      '# LOCALCHAT_B9180_PATCH',
+                      'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)',
+                      'set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+                      'set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)',
+                      'set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+                      'set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)',
+                      'set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+                      'set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+                      'include_directories(',
+                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/include',
+                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/ggml/include',
+                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/src',
+                      '  ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/common',
+                      ')',
+                      '',
+                  ]
+                  for k, line in enumerate(opts):
+                      ls.insert(idx + 1 + k, line + '\n')
                   open(cml, 'w').writelines(ls)
                   print('patched', cml)
           PY
@@ -100,7 +127,7 @@ jobs:
               print('::error::build.log 不存在，失败发生在编译之前的步骤')
               raise SystemExit(0)
           lines = open("build.log", errors="ignore").read().splitlines()
-          pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|CMake Error|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|AAPT|Exception")
+          pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|fatal error|CMake Error|C/C\+\+:|ninja:|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|ProcessException|AAPT|Exception")
           hits = [(i, l) for i, l in enumerate(lines) if pat.search(l)]
           keep = set()
           for i, _ in hits:
