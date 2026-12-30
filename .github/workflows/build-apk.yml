@@ -225,6 +225,29 @@ jobs:
                             'runOnUiThread(() -> tvStatus.setText(stage + " " + percent + "%")); }', 1)
               open(pm, 'w').write(u)
               print('patched MainActivity.java (导入挪到后台线程 + 进度节流)')
+
+          # ---------- 4. ModelImporter.java：解压阶段加细粒度进度（卡 30% 修复） ----------
+          pi = 'app/src/main/java/com/localchat/app/util/ModelImporter.java'
+          if not os.path.isfile(pi):
+              print('WARN: 找不到', pi)
+          elif 'LOCALCHAT_UNZIP_PROGRESS_FIX' in open(pi, errors='ignore').read():
+              print('ModelImporter.java 已打过补丁')
+          else:
+              v = open(pi, errors='ignore').read()
+              old = ('                try (FileOutputStream fos = new FileOutputStream(f)) { int m;\n'
+                     '                    while ((m = zis.read(buf)) > 0) fos.write(buf, 0, m); }\n'
+                     '                if (en.toLowerCase().endsWith(".gguf")) ggufName = en;\n'
+                     '                if (total > 0) cb.onProgress("解压 " + en, Math.min(30 + (int)(done * 60 / total), 95));')
+              new = ('                // LOCALCHAT_UNZIP_PROGRESS_FIX\n'
+                     '                try (FileOutputStream fos = new FileOutputStream(f)) { int m; long w = 0;\n'
+                     '                    while ((m = zis.read(buf)) > 0) { fos.write(buf, 0, m); w += m;\n'
+                     '                        if (total > 0) cb.onProgress("解压 " + en,\n'
+                     '                            Math.min(30 + (int)(w * 60 / total), 95)); } }\n'
+                     '                if (en.toLowerCase().endsWith(".gguf")) ggufName = en;')
+              assert old in v, 'ModelImporter importZip 结构不符'
+              v = v.replace(old, new, 1)
+              open(pi, 'w').write(v)
+              print('patched ModelImporter.java (解压按字节回调进度)')
           PY
 
       # >>> ADD-2 : 编译期断言（防 CI 静默产出仍会黑屏的 APK）
@@ -239,6 +262,9 @@ jobs:
           echo "--- 检查导入线程修复 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java \
             && echo "OK: 导入已挪出主线程" || { echo "::error::导入仍在主线程，会黑屏"; exit 1; }
+          echo "--- 检查解压进度修复 ---"
+          grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java \
+            && echo "OK: 解压有细粒度进度" || { echo "::error::解压进度缺失，界面会卡在 30%"; exit 1; }
           echo "--- 检查 ABI ---"
           grep -n "abiFilters" app/build.gradle || true
         # <<< END ADD
