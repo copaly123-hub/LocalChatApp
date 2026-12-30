@@ -26,9 +26,12 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.1.8937393" "cmake;3.22.1"
 
-      - name: Fetch llama.cpp
+      - name: Fetch llama.cpp (b9180 for qwen35)
         run: |
-          git clone --depth 1 --branch b3800 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+          rm -rf app/src/main/jni/llama.cpp
+          git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+          echo "--- 架构确认 ---"
+          grep -ro 'qwen35' app/src/main/jni/llama.cpp/src/ | head -5 || echo "WARN: qwen35 字样未找到"
 
       - name: Patch sources
         run: |
@@ -36,6 +39,8 @@ jobs:
           #pragma once
           #include "llama.h"
           #include <vector>
+          #ifndef LLAMA_COMPAT_BATCH_ADD
+          #define LLAMA_COMPAT_BATCH_ADD
           static void llama_batch_add(struct llama_batch & batch, llama_token id, llama_pos pos,
                                      const std::vector<llama_seq_id> & seq_ids, bool logits) {
               batch.token   [batch.n_tokens] = id;
@@ -45,9 +50,14 @@ jobs:
               batch.logits  [batch.n_tokens] = logits;
               batch.n_tokens++;
           }
+          #endif
           EOF
-          sed -i 's|#include "llama.h"|#include "llama.h"\n#include "llama_compat.h"|' app/src/main/jni/llama_jni.cpp
+          for f in app/src/main/jni/*.cpp; do
+            [ -f "$f" ] || continue
+            grep -q 'llama_compat.h' "$f" || sed -i 's|#include "llama.h"|#include "llama.h"\n#include "llama_compat.h"|' "$f"
+          done
           python3 - <<'PY'
+          import os
           p = 'app/src/main/java/com/localchat/app/llm/ChatEngine.java'
           lines = open(p).read().splitlines(True)
           out = []
@@ -62,6 +72,13 @@ jobs:
           assert 'final String result = out;' in s, 'ChatEngine.java 结构不符'
           open(p, 'w').write(s)
           print('ChatEngine.java patched')
+          for cml in ['app/src/main/jni/CMakeLists.txt', 'app/src/main/cpp/CMakeLists.txt']:
+              if os.path.isfile(cml) and 'LLAMA_BUILD_COMMON' not in open(cml).read():
+                  ls = open(cml).read().splitlines(True)
+                  idx = next((i for i, x in enumerate(ls) if 'cmake_minimum_required' in x), -1)
+                  ls.insert(idx + 1, 'set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)\n')
+                  open(cml, 'w').writelines(ls)
+                  print('patched', cml)
           PY
 
       - name: Set up Gradle
@@ -83,7 +100,7 @@ jobs:
               print('::error::build.log 不存在，失败发生在编译之前的步骤')
               raise SystemExit(0)
           lines = open("build.log", errors="ignore").read().splitlines()
-          pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|CMake Error|undefined reference|was not declared|Could not find|Could not resolve|Caused by:|Compilation failed|AAPT|Exception")
+          pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|CMake Error|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|AAPT|Exception")
           hits = [(i, l) for i, l in enumerate(lines) if pat.search(l)]
           keep = set()
           for i, _ in hits:
