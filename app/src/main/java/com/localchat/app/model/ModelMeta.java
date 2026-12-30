@@ -32,6 +32,12 @@ public class ModelMeta implements Serializable {
     /** 该模型在本地的绝对目录（导入时填充，不写入 manifest） */
     public transient String dirPath = "";
 
+    /** 模型文件字节数 */
+    public transient long sizeBytes = 0;
+
+    /** 模型来源 Uri（预留） */
+    public transient String sourceUri = "";
+
     /** GGUF 完整路径 */
     public String ggufPath() {
         if (ggufFile == null || ggufFile.isEmpty()) return "";
