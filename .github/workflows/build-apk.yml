@@ -28,7 +28,25 @@ jobs:
 
       - name: Fetch llama.cpp
         run: |
-          git clone --depth 1 --branch b10000 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+          git clone --depth 1 --branch b3800 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+
+      - name: Patch JNI compat
+        run: |
+          cat > app/src/main/jni/llama_compat.h <<'EOF'
+          #pragma once
+          #include "llama.h"
+          #include <vector>
+          static void llama_batch_add(struct llama_batch & batch, llama_token id, llama_pos pos,
+                                     const std::vector<llama_seq_id> & seq_ids, bool logits) {
+              batch.token   [batch.n_tokens] = id;
+              batch.pos     [batch.n_tokens] = pos;
+              batch.n_seq_id[batch.n_tokens] = (int) seq_ids.size();
+              for (size_t i = 0; i < seq_ids.size(); ++i) batch.seq_id[batch.n_tokens][i] = seq_ids[i];
+              batch.logits  [batch.n_tokens] = logits;
+              batch.n_tokens++;
+          }
+          EOF
+          sed -i 's|#include "llama.h"|#include "llama.h"\n#include "llama_compat.h"|' app/src/main/jni/llama_jni.cpp
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -43,4 +61,3 @@ jobs:
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/*.apk
-
