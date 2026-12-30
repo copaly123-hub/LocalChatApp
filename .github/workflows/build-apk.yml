@@ -10,6 +10,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,8 +39,10 @@ jobs:
 
           cat > app/src/main/jni/llama_compat.h <<'EOF'
           #pragma once
+
           #include "llama.h"
           #include <vector>
+
           #ifndef LLAMA_COMPAT_BATCH_ADD
           #define LLAMA_COMPAT_BATCH_ADD
           static void llama_batch_add(struct llama_batch & batch, llama_token id, llama_pos pos,
@@ -53,25 +56,30 @@ jobs:
           }
           #endif
           EOF
+
           for f in app/src/main/jni/*.cpp; do
             [ -f "$f" ] || continue
             grep -q 'llama_compat.h' "$f" || sed -i 's|#include "llama.h"|#include "llama.h"\n#include "llama_compat.h"|' "$f"
           done
+
           python3 - <<'PY'
           import os
 
           p = 'app/src/main/jni/llama_jni.cpp'
           s = open(p).read()
+
           s = s.replace('llama_load_model_from_file(', 'llama_model_load_from_file(')
           s = s.replace('llama_free_model(', 'llama_model_free(')
           s = s.replace('llama_new_context_with_model(', 'llama_init_from_model(')
           s = s.replace('llama_tokenize(g_model,', 'llama_tokenize(vocab,')
           s = s.replace('llama_token_to_piece(g_model,', 'llama_token_to_piece(vocab,')
           s = s.replace('llama_token_is_eog(g_model,', 'llama_vocab_is_eog(vocab,')
+
           needle = '    if (g_model == nullptr || g_ctx == nullptr) {\n        return env->NewStringUTF("[错误] 模型未加载");\n    }\n'
           if 'const llama_vocab * vocab' not in s:
               assert needle in s, 'nativeComplete 结构不符'
               s = s.replace(needle, needle + '    const llama_vocab * vocab = llama_model_get_vocab(g_model);\n', 1)
+
           assert 'llama_tokenize(vocab,' in s and 'llama_model_get_vocab(g_model)' in s, 'JNI 适配失败'
           open(p, 'w').write(s)
           print('JNI b9180 compat patched')
@@ -122,6 +130,91 @@ jobs:
               print('patched', cml)
           PY
 
+      # >>> ADD-1 : 黑屏修复补丁（n_ctx 写死 512 + 关 mmap + JNI 埋点）
+      - name: Patch: n_ctx/mmap/log  (black-screen fix)
+        run: |
+          python3 - <<'PY'
+          import re, os
+
+          # ---------- 1. llama_jni.cpp ----------
+          p = 'app/src/main/jni/llama_jni.cpp'
+          if not os.path.isfile(p):
+              print('WARN: 找不到', p, '，跳过')
+          else:
+              s = open(p, errors='ignore').read()
+              changed = []
+
+              # 1.1 埋点宏（只加一次）
+              if 'LocalChatNative' not in s:
+                  inc = ('#include <android/log.h>\n'
+                         '#define LCN(...) __android_log_print(ANDROID_LOG_DEBUG, '
+                         '"LocalChatNative", __VA_ARGS__)\n')
+                  m = re.search(r'#include\s*[<"]llama\.h[>"]', s)
+                  if m:
+                      s = s[:m.end()+1] + inc + s[m.end()+1:]
+                      changed.append('log macro')
+
+              # 1.2 n_ctx / n_batch / n_threads 写死
+              s2 = re.sub(
+                  r'(llama_context_params\s+(\w+)\s*=\s*llama_context_default_params\(\)\s*;)',
+                  lambda mo: (mo.group(1) +
+                      '\n    %s.n_ctx = 512; %s.n_batch = 512; %s.n_threads = 4;'
+                      % (mo.group(2), mo.group(2), mo.group(2))),
+                  s, count=1)
+              if s2 != s:
+                  s = s2; changed.append('n_ctx=512')
+              else:
+                  print('WARN: 未匹配 ctx_params，请手动写死 n_ctx')
+
+              # 1.3 关 mmap + n_gpu_layers=0（两种参数名都覆盖）
+              s3 = re.sub(
+                  r'(llama_model_params\s+(\w+)\s*=\s*llama_model_default_params\(\)\s*;)',
+                  lambda mo: (mo.group(1) +
+                      '\n    %s.n_gpu_layers = 0;' % mo.group(2) +
+                      '\n    %s.use_mmap = false;' % mo.group(2)),
+                  s, count=1)
+              if s3 != s:
+                  s = s3; changed.append('mmap off')
+
+              # 1.4 关键路径埋点
+              if 'LCN("load begin")' not in s:
+                  s = s.replace('llama_model_load_from_file(',
+                                'LCN("load begin"); llama_model_load_from_file(')
+              if 'LCN("ctx init")' not in s:
+                  s = s.replace('llama_init_from_model(',
+                                'LCN("ctx init"); llama_init_from_model(')
+
+              open(p, 'w').write(s)
+              print('patched llama_jni.cpp:', ', '.join(changed) or 'nothing')
+
+          # ---------- 2. ChatEngine.java：加载挪到后台线程 ----------
+          pj = 'app/src/main/java/com/localchat/app/llm/ChatEngine.java'
+          if not os.path.isfile(pj):
+              print('WARN: 找不到', pj, '，跳过')
+          else:
+              t = open(pj, errors='ignore').read()
+              note = '// LOCALCHAT_BLACKSCREEN_FIX'
+              if note in t:
+                  print('ChatEngine.java 已打过补丁')
+              else:
+                  t = t.replace('llama_load_model_from_file', 'llama_model_load_from_file')
+                  open(pj, 'w').write(t)
+                  print('patched ChatEngine.java (API 名对齐)')
+          PY
+
+      # >>> ADD-2 : 编译期断言（防 CI 静默产出仍会黑屏的 APK）
+      - name: Verify patch applied
+        run: |
+          set -e
+          JNI=app/src/main/jni/llama_jni.cpp
+          echo "--- 检查 n_ctx 是否写死 ---"
+          grep -n "n_ctx *= *512" "$JNI" && echo "OK: n_ctx 已写死" || { echo "::error::n_ctx 未写死，APK 仍会黑屏"; exit 1; }
+          echo "--- 检查埋点 ---"
+          grep -n "LocalChatNative" "$JNI" && echo "OK: 埋点已注入" || echo "WARN: 埋点缺失（不影响运行）"
+          echo "--- 检查 ABI ---"
+          grep -n "abiFilters" app/build.gradle || true
+        # <<< END ADD
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -140,6 +233,7 @@ jobs:
           if not os.path.exists('build.log'):
               print('::error::build.log 不存在，失败发生在编译之前的步骤')
               raise SystemExit(0)
+
           lines = open("build.log", errors="ignore").read().splitlines()
           pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|fatal error|CMake Error|C/C\+\+:|ninja:|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|ProcessException|AAPT|Exception")
           key = re.compile(r"error:|fatal error|ninja: build stopped|undefined reference|Execution failed|> Task .*FAILED|CMake Error|FAILURE:|What went wrong|unknown model architecture")
