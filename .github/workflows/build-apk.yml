@@ -37,8 +37,8 @@ jobs:
           set -e
 
           # ---- 1. 版本号 2.7 + 只编 arm64-v8a ----
-          sed -i 's/versionCode 1/versionCode 27/' app/build.gradle
-          sed -i 's/versionName "1.0"/versionName "2.7"/' app/build.gradle
+          sed -i 's/versionCode 1/versionCode 28/' app/build.gradle
+          sed -i 's/versionName "1.0"/versionName "2.7.1"/' app/build.gradle
           sed -i 's/abiFilters "arm64-v8a", "armeabi-v7a"/abiFilters "arm64-v8a"/' app/build.gradle
           grep -nE "versionCode|versionName|abiFilters" app/build.gradle
 
@@ -134,6 +134,9 @@ jobs:
               cparams.n_ubatch        = 512;
               cparams.n_threads       = nThreads;
               cparams.n_threads_batch = nThreads;
+              // [h] KV cache 量化 q8_0：decode 受内存带宽限制，KV 读带宽减半
+              cparams.type_k = GGML_TYPE_Q8_0;
+              cparams.type_v = GGML_TYPE_Q8_0;
           
               LOGD("ctx init: n_ctx=%u n_batch=%u threads=%d",
                    cparams.n_ctx, cparams.n_batch, nThreads);
@@ -237,6 +240,8 @@ jobs:
           
               std::string out;
               int nCur = nTok;
+              // [h] 生成 batch 循环外只建一次，循环内重置复用
+              llama_batch gb = llama_batch_init(1, 0, 1);
               // [d] 恢复完整 g_max_tokens，不再压到 96 步
               const int maxGen = g_max_tokens;
               LOGD("gen start, max=%d", maxGen);
@@ -253,7 +258,8 @@ jobs:
                       out.append(buf, n);
                       // [g] 只推完整的 UTF-8 前缀：中文可能被拆成多个 token，
                       //     NewStringUTF 遇到半个字符会出错，进而让流式永久断掉
-                      if (jCb && mid) {
+                      // [h] 每 3 个 token 回推一次，减少 NewStringUTF 拷贝与主线程重排版
+                      if (jCb && mid && (i % 3 == 0)) {
                           size_t safe = out.size();
                           // 回退掉尾部所有 continuation byte，定位到 lead byte
                           while (safe > 0 && ((unsigned char) out[safe - 1] & 0xC0) == 0x80) --safe;
@@ -276,10 +282,10 @@ jobs:
                   }
                   if ((i & 7) == 0) LOGD("gen step %d", i);
           
-                  llama_batch b2 = llama_batch_init(1, 0, 1);
-                  llama_batch_add(b2, id, nCur, {0}, true);
-                  ret = llama_decode(g_ctx, b2);
-                  llama_batch_free(b2);
+                  // [h] 复用 batch，省掉每 token 一次 malloc/free
+                  gb.n_tokens = 0;
+                  llama_batch_add(gb, id, nCur, {0}, true);
+                  ret = llama_decode(g_ctx, gb);
                   if (ret != 0) {
                       LOGE("gen decode 失败 ret=%d at step %d", ret, i);
                       break;
@@ -287,6 +293,7 @@ jobs:
                   nCur++;
               }
           
+              llama_batch_free(gb);
               llama_sampler_free(smpl);
               LOGD("complete done: %d chars", (int) out.size());
               return env->NewStringUTF(out.c_str());
@@ -514,7 +521,8 @@ jobs:
                   this.meta = m;
                   exec.execute(() -> {
                       try {
-                          int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+                          // [h] 骁龙 870 四个 A77 大核，锁 4 线程；不再 /2 退化到 2
+                          int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
                           boolean ok = LlamaBridge.load(m.ggufPath(), m.contextSize, threads);
                           if (ok) {
                               LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP, m.maxTokens);
@@ -1215,13 +1223,18 @@ jobs:
           grep -n "mparams.use_mmap     = true" "$JNI" && echo "OK: mmap 已恢复" || { echo "::error::mmap 未修复"; exit 1; }
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
-          echo "--- 版本号 2.7 ---"
+          echo "--- 版本号 2.7.1 ---"
           grep -n 'versionCode 28' app/build.gradle
           grep -n 'versionName "2.7.1"' app/build.gradle
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::仍会进 thinking 模式"; exit 1; }
           grep -n "只推完整的 UTF-8 前缀" "$JNI" && echo "OK: 流式不会因半个字符断掉" || { echo "::error::流式 UTF-8 未加固"; exit 1; }
+          echo "--- h. 出字提速 ---"
+          grep -n "gb.n_tokens = 0" "$JNI" && echo "OK: 生成 batch 复用" || { echo "::error::batch 未复用"; exit 1; }
+          grep -n "cparams.type_k = GGML_TYPE_Q8_0" "$JNI" && echo "OK: KV cache q8_0" || { echo "::error::KV 未量化"; exit 1; }
+          grep -n "i % 3 == 0" "$JNI" && echo "OK: UI 回推节流" || { echo "::error::未节流"; exit 1; }
+          grep -n "Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()))" app/src/main/java/com/localchat/app/llm/ChatEngine.java && echo "OK: 线程锁 4" || { echo "::error::线程数未锁定"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java
           grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
@@ -1270,15 +1283,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v2.7.1
+      - name: Rename APK to v2.8
         if: success()
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v2.7.1.apk
-          ls -la LocalChat-v2.7.1.apk
+          ls -la LocalChat-v2.8.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v2.7.1
-          path: LocalChat-v2.7.1.apk
+          name: LocalChat-v2.8
+          path: LocalChat-v2.8.apk
           if-no-files-found: error
