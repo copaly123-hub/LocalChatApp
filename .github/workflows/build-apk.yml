@@ -32,16 +32,16 @@ jobs:
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
-      - name: 'Apply v3.1 sources (a~j fixes, full-file overwrite)'
+      - name: 'Apply v3.2 sources (a~k fixes, full-file overwrite)'
         run: |
           set -e
 
-          # ---- 1. 版本号 3.1 + 只编 arm64-v8a ----
+          # ---- 1. 版本号 3.2 + 只编 arm64-v8a ----
           python3 - <<'PY'
           p = "app/build.gradle"
           s = open(p).read()
-          s = s.replace("versionCode 1", "versionCode 31")
-          s = s.replace('versionName "1.0"', 'versionName "3.1"')
+          s = s.replace("versionCode 1", "versionCode 32")
+          s = s.replace('versionName "1.0"', 'versionName "3.2"')
           s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
           open(p, "w").write(s)
           PY
@@ -664,6 +664,8 @@ jobs:
 
           import com.localchat.app.R;
           import com.localchat.app.llm.ChatEngine;
+          import com.localchat.app.qq.QqBridge;
+          import com.localchat.app.qq.QqConfigActivity;
           import com.localchat.app.model.ChatMessage;
           import com.localchat.app.model.ModelMeta;
           import com.localchat.app.util.ModelImporter;
@@ -716,6 +718,11 @@ jobs:
                   findViewById(R.id.btnSwitch).setOnClickListener(v -> showModelList());
                   tvModel.setOnClickListener(v -> showModelList());
                   findViewById(R.id.btnClear).setOnClickListener(v -> clearChat());
+                  // LOCALCHAT_QQ_V32：绑定桥接并按需自动启动
+                  QqBridge.get().bind(engine);
+                  QqBridge.get().autoStart(getApplicationContext());
+                  findViewById(R.id.btnQq).setOnClickListener(v ->
+                          startActivity(new Intent(this, QqConfigActivity.class)));
                   // LOCALCHAT_DEBUG_V31：调试终端入口
                   findViewById(R.id.btnDebug).setOnClickListener(v ->
                           startActivity(new Intent(this, DebugActivity.class)));
@@ -1156,6 +1163,18 @@ jobs:
                       android:paddingStart="8dp"
                       android:paddingEnd="8dp"
                       android:text="清空"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
+                  <!-- LOCALCHAT_QQ_V32 -->
+                  <TextView
+                      android:id="@+id/btnQq"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="QQ"
                       android:textSize="13sp"
                       android:textColor="#8FA0C8" />
 
@@ -1622,6 +1641,769 @@ jobs:
           </LinearLayout>
           RES_EOF_8
 
+          # ---- 12. LOCALCHAT_QQ_V32：OneBot 11 QQ 桥接 ----
+          mkdir -p app/src/main/java/com/localchat/app/qq
+          cat > app/src/main/java/com/localchat/app/qq/QqBridge.java <<'SRC_EOF_10'
+          package com.localchat.app.qq;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Base64;
+          import android.util.Log;
+
+          import com.google.gson.Gson;
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.localchat.app.llm.ChatEngine;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.DataInputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.Socket;
+          import java.net.URI;
+          import java.nio.charset.StandardCharsets;
+          import java.security.SecureRandom;
+          import java.util.ArrayDeque;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicLong;
+
+          import javax.net.ssl.SSLSocketFactory;
+
+          /**
+           * LOCALCHAT_QQ_V32：OneBot 11 正向 WebSocket 桥接。
+           *
+           * 重要：本 App 不内置 QQ 登录协议，也不冒充 QQ 客户端。
+           * 需要外部协议端（NapCat / LLOneBot 等，OneBot 11 正向 WebSocket）已登录小号，
+           * 本类只负责"收事件 -> 本地模型生成 -> 调 send_msg 回消息"。
+           *
+           * 安全：只读允许的消息类型、串行队列、回复长度上限、断线重连、心跳。
+           */
+          public class QqBridge {
+
+              public static final String TAG = "LocalChatQQ";
+              private static final QqBridge I = new QqBridge();
+              public static QqBridge get() { return I; }
+
+              public interface Listener {
+                  void onState(String s);
+              }
+
+              /** 待处理的一条 QQ 消息 */
+              private static class Msg {
+                  String text;
+                  long userId;
+                  long groupId;   // 0 表示私聊
+              }
+
+              private final Gson gson = new Gson();
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final ExecutorService conn = Executors.newSingleThreadExecutor();
+              private final ExecutorService work = Executors.newSingleThreadExecutor();
+              private final ArrayDeque<Msg> queue = new ArrayDeque<>();
+              private final AtomicLong echo = new AtomicLong(1);
+
+              private volatile ChatEngine engine;
+              private volatile Listener listener;
+              private volatile boolean running;
+              private volatile boolean generating;
+              private volatile Ws ws;
+              private volatile long selfId;
+              private SharedPreferences pref;
+              private Config cfg = new Config();
+
+              private static class Config {
+                  String url = "ws://192.168.1.10:3001";
+                  String token = "";
+                  String prefix = "";
+                  String groups = "";
+                  boolean allowPrivate = true;
+                  boolean atOnly = true;
+                  boolean autoStart = false;
+                  int maxChars = 300;
+              }
+
+              public void bind(ChatEngine e) { this.engine = e; }
+
+              public void setListener(Listener l) { this.listener = l; }
+
+              public boolean isRunning() { return running; }
+
+              private void state(String s) {
+                  Log.i(TAG, s);
+                  Listener l = listener;
+                  if (l != null) main.post(() -> l.onState(s));
+              }
+
+              private Config load(Context c) {
+                  pref = c.getSharedPreferences("qq_bridge", Context.MODE_PRIVATE);
+                  Config f = new Config();
+                  f.url = pref.getString("url", f.url);
+                  f.token = pref.getString("token", f.token);
+                  f.prefix = pref.getString("prefix", f.prefix);
+                  f.groups = pref.getString("groups", f.groups);
+                  f.allowPrivate = pref.getBoolean("allowPrivate", true);
+                  f.atOnly = pref.getBoolean("atOnly", true);
+                  f.autoStart = pref.getBoolean("autoStart", false);
+                  f.maxChars = pref.getInt("maxChars", 300);
+                  return f;
+              }
+
+              public void save(Context c, String url, String token, String prefix, String groups,
+                               boolean allowPrivate, boolean atOnly, boolean autoStart, int maxChars) {
+                  pref = c.getSharedPreferences("qq_bridge", Context.MODE_PRIVATE);
+                  pref.edit()
+                          .putString("url", url)
+                          .putString("token", token)
+                          .putString("prefix", prefix)
+                          .putString("groups", groups)
+                          .putBoolean("allowPrivate", allowPrivate)
+                          .putBoolean("atOnly", atOnly)
+                          .putBoolean("autoStart", autoStart)
+                          .putInt("maxChars", maxChars)
+                          .apply();
+                  cfg = load(c);
+              }
+
+              public String[] readConfig(Context c) {
+                  Config f = load(c);
+                  return new String[]{f.url, f.token, f.prefix, f.groups,
+                          String.valueOf(f.allowPrivate), String.valueOf(f.atOnly),
+                          String.valueOf(f.autoStart), String.valueOf(f.maxChars)};
+              }
+
+              public void autoStart(Context c) {
+                  cfg = load(c);
+                  if (cfg.autoStart && !running) start(c);
+              }
+
+              public synchronized void start(Context c) {
+                  cfg = load(c);
+                  if (running) { state("已在运行"); return; }
+                  if (engine == null) { state("未绑定聊天引擎，请先打开主界面"); return; }
+                  running = true;
+                  state("启动中 → " + cfg.url);
+                  conn.execute(this::runLoop);
+              }
+
+              public synchronized void stop() {
+                  running = false;
+                  Ws w = ws;
+                  if (w != null) w.closeQuietly();
+                  ws = null;
+                  queue.clear();
+                  state("已停止");
+              }
+
+              /** 断线自动重连，直到 stop() */
+              private void runLoop() {
+                  while (running) {
+                      Ws w = new Ws(cfg.url, cfg.token, this::onText);
+                      ws = w;
+                      try {
+                          w.connect();
+                          state("已连接 OneBot（小号在线）");
+                          w.readLoop();
+                      } catch (Throwable t) {
+                          state("连接断开：" + t.getMessage());
+                      } finally {
+                          w.closeQuietly();
+                          if (ws == w) ws = null;
+                      }
+                      if (!running) break;
+                      state("5 秒后重连…");
+                      try { Thread.sleep(5000); } catch (InterruptedException e) { break; }
+                  }
+              }
+
+              private void onText(String text) {
+                  try {
+                      JsonObject o = gson.fromJson(text, JsonObject.class);
+                      if (o == null) return;
+                      if (o.has("self_id") && !o.get("self_id").isJsonNull()) {
+                          try { selfId = o.get("self_id").getAsLong(); } catch (Exception ignored) { }
+                      }
+                      // API 回执，不做业务处理，只记日志
+                      if (o.has("echo") && o.has("retcode")) {
+                          Log.d(TAG, "api echo " + o.get("echo") + " retcode=" + o.get("retcode"));
+                          return;
+                      }
+                      JsonElement pt = o.get("post_type");
+                      if (pt == null || !"message".equals(pt.getAsString())) return;
+                      handleMessage(o);
+                  } catch (Throwable t) {
+                      Log.w(TAG, "事件解析异常: " + t.getMessage());
+                  }
+              }
+
+              private void handleMessage(JsonObject o) {
+                  JsonElement mt = o.get("message_type");
+                  if (mt == null) return;
+                  boolean group = "group".equals(mt.getAsString());
+                  if (!group && !"private".equals(mt.getAsString())) return;
+                  if (!group && !cfg.allowPrivate) return;
+
+                  long uid = lng(o, "user_id");
+                  long gid = group ? lng(o, "group_id") : 0;
+                  if (group && !groupAllowed(gid)) return;
+
+                  // 提取纯文本 + 判断是否被 @
+                  StringBuilder sb = new StringBuilder();
+                  boolean atMe = false;
+                  JsonElement m = o.get("message");
+                  if (m != null && m.isJsonPrimitive()) {
+                      sb.append(stripCq(m.getAsString()));
+                  } else if (m != null && m.isJsonArray()) {
+                      JsonArray arr = m.getAsJsonArray();
+                      for (JsonElement seg : arr) {
+                          if (!seg.isJsonObject()) continue;
+                          JsonObject so = seg.getAsJsonObject();
+                          JsonElement ty = so.get("type");
+                          if (ty == null) continue;
+                          JsonObject data = so.has("data") && so.get("data").isJsonObject()
+                                  ? so.getAsJsonObject("data") : new JsonObject();
+                          if ("text".equals(ty.getAsString())) {
+                              sb.append(str(data, "text"));
+                          } else if ("at".equals(ty.getAsString())) {
+                              String qq = str(data, "qq");
+                              if (selfId != 0 && qq.equals(String.valueOf(selfId))) atMe = true;
+                          }
+                      }
+                  }
+                  String raw = sb.toString().trim();
+                  if (raw.isEmpty()) return;
+
+                  String ask = raw;
+                  if (!cfg.prefix.isEmpty()) {
+                      if (!ask.startsWith(cfg.prefix)) {
+                          if (!atMe) return;
+                      } else {
+                          ask = ask.substring(cfg.prefix.length()).trim();
+                      }
+                  } else if (cfg.atOnly && group && !atMe) {
+                      return;
+                  }
+                  if (ask.isEmpty()) return;
+
+                  Msg msg = new Msg();
+                  msg.text = ask;
+                  msg.userId = uid;
+                  msg.groupId = gid;
+                  synchronized (queue) {
+                      if (queue.size() >= 20) { state("队列已满，丢弃一条消息"); return; }
+                      queue.add(msg);
+                  }
+                  work.execute(this::pump);
+              }
+
+              private boolean groupAllowed(long gid) {
+                  if (cfg.groups.trim().isEmpty()) return true;
+                  Set<String> allow = new HashSet<>(Arrays.asList(cfg.groups.split("[,，\\s]+")));
+                  return allow.contains(String.valueOf(gid));
+              }
+
+              private static String stripCq(String s) {
+                  return s.replaceAll("\\[CQ:[^]]*]", "").trim();
+              }
+
+              /** 串行消费：本地模型一次只能生成一条，多消息排队不并发 */
+              private void pump() {
+                  if (generating) return;
+                  Msg msg;
+                  synchronized (queue) { msg = queue.poll(); }
+                  if (msg == null || !running) return;
+                  generating = true;
+                  state("生成中：" + msg.text);
+                  ChatEngine e = engine;
+                  if (e == null) { generating = false; return; }
+                  e.send(msg.text, new ChatEngine.ReplyCallback() {
+                      @Override public void onToken(String piece) { /* QQ 侧不需要流式 */ }
+                      @Override public void onDone(String full) {
+                          work.execute(() -> {
+                              reply(msg, full);
+                              generating = false;
+                              work.execute(QqBridge.this::pump);
+                          });
+                      }
+                      @Override public void onError(String err) {
+                          Log.w(TAG, "生成失败: " + err);
+                          generating = false;
+                          work.execute(QqBridge.this::pump);
+                      }
+                  });
+              }
+
+              private void reply(Msg msg, String full) {
+                  if (!running || full == null) return;
+                  String out = full.trim();
+                  if (out.isEmpty()) out = "（本地模型没有生成内容）";
+                  int cap = Math.max(50, Math.min(1000, cfg.maxChars));
+                  if (out.length() > cap) out = out.substring(0, cap) + "…";
+                  JsonObject p = new JsonObject();
+                  p.addProperty("message_type", msg.groupId == 0 ? "private" : "group");
+                  if (msg.groupId == 0) p.addProperty("user_id", msg.userId);
+                  else p.addProperty("group_id", msg.groupId);
+                  p.addProperty("message", out);
+                  JsonObject api = new JsonObject();
+                  api.addProperty("action", "send_msg");
+                  api.add("params", p);
+                  api.addProperty("echo", "lc-" + echo.getAndIncrement());
+                  sendApi(gson.toJson(api));
+                  state("已回复 → " + (msg.groupId == 0 ? "私聊" : "群 " + msg.groupId));
+              }
+
+              private void sendApi(String json) {
+                  Ws w = ws;
+                  if (w != null) w.sendText(json);
+                  else Log.w(TAG, "WS 未连接，无法发送");
+              }
+
+              private static long lng(JsonObject o, String k) {
+                  try { return o.has(k) ? o.get(k).getAsLong() : 0; } catch (Exception e) { return 0; }
+              }
+
+              private static String str(JsonObject o, String k) {
+                  try { return o.has(k) ? o.get(k).getAsString() : ""; } catch (Exception e) { return ""; }
+              }
+
+              /** 最小 RFC6455 客户端：不引第三方依赖，支持 ws/wss、掩码帧、ping/pong、分片 */
+              private static class Ws {
+                  interface Sink { void onText(String s); }
+
+                  private final String url, token;
+                  private final Sink sink;
+                  private Socket socket;
+                  private InputStream in;
+                  private OutputStream out;
+                  private volatile boolean closed;
+                  private final SecureRandom rnd = new SecureRandom();
+                  private long lastPing;
+
+                  Ws(String url, String token, Sink sink) {
+                      this.url = url; this.token = token; this.sink = sink;
+                  }
+
+                  void connect() throws Exception {
+                      URI u = new URI(url);
+                      String scheme = u.getScheme();
+                      boolean ssl = "wss".equals(scheme);
+                      int port = u.getPort() > 0 ? u.getPort() : (ssl ? 443 : 80);
+                      String host = u.getHost();
+                      if (host == null) throw new IOException("WS 地址无效");
+                      socket = ssl
+                              ? SSLSocketFactory.getDefault().createSocket(host, port)
+                              : new Socket(host, port);
+                      socket.setSoTimeout(60000);
+                      in = new DataInputStream(socket.getInputStream());
+                      out = socket.getOutputStream();
+
+                      byte[] key = new byte[16];
+                      rnd.nextBytes(key);
+                      String sec = Base64.encodeToString(key, Base64.NO_WRAP);
+                      String path = u.getRawPath();
+                      if (path == null || path.isEmpty()) path = "/";
+                      if (u.getRawQuery() != null) path += "?" + u.getRawQuery();
+                      StringBuilder req = new StringBuilder();
+                      req.append("GET ").append(path).append(" HTTP/1.1\r\n");
+                      req.append("Host: ").append(host).append(":").append(port).append("\r\n");
+                      req.append("Upgrade: websocket\r\nConnection: Upgrade\r\n");
+                      req.append("Sec-WebSocket-Key: ").append(sec).append("\r\n");
+                      req.append("Sec-WebSocket-Version: 13\r\n");
+                      if (token != null && !token.isEmpty())
+                          req.append("Authorization: Bearer ").append(token).append("\r\n");
+                      req.append("\r\n");
+                      out.write(req.toString().getBytes(StandardCharsets.UTF_8));
+                      out.flush();
+
+                      // 读握手响应头
+                      ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+                      int matched = 0;
+                      byte[] pat = "\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+                      while (matched < 4) {
+                          int b = in.read();
+                          if (b < 0) throw new IOException("握手被对端关闭");
+                          hdr.write(b);
+                          matched = (b == pat[matched]) ? matched + 1 : (b == pat[0] ? 1 : 0);
+                          if (hdr.size() > 65536) throw new IOException("握手响应过大");
+                      }
+                      String head = new String(hdr.toByteArray(), StandardCharsets.UTF_8);
+                      if (!head.contains(" 101")) throw new IOException("WS 握手失败: " + head.split("\r\n")[0]);
+                      // OneBot 有的实现把 Sec-WebSocket-Accept 放后面，这里只校验 101 足够
+                      lastPing = System.currentTimeMillis();
+                  }
+
+                  void readLoop() throws Exception {
+                      StringBuilder frag = new StringBuilder();
+                      while (!closed) {
+                          int b0;
+                          try { b0 = in.read(); }
+                          catch (java.net.SocketTimeoutException te) {
+                              lastPing = System.currentTimeMillis();
+                              sendFrame(0x9, new byte[0]);
+                              continue;
+                          }
+                          if (b0 < 0) throw new IOException("连接关闭");
+                          int b1 = in.read();
+                          if (b1 < 0) throw new IOException("连接关闭");
+                          boolean fin = (b0 & 0x80) != 0;
+                          int op = b0 & 0x0F;
+                          boolean masked = (b1 & 0x80) != 0;
+                          long len = b1 & 0x7F;
+                          if (len == 126) len = readU16();
+                          else if (len == 127) len = readU64();
+                          if (len > 4 * 1024 * 1024) throw new IOException("帧过大");
+                          byte[] mask = null;
+                          if (masked) { mask = readFully(4); }
+                          byte[] payload = readFully((int) len);
+                          if (mask != null) {
+                              for (int i = 0; i < payload.length; i++)
+                                  payload[i] ^= mask[i & 3];
+                          }
+                          if (op == 0x9) {            // ping -> pong
+                              sendFrame(0xA, payload);
+                              continue;
+                          }
+                          if (op == 0xA) continue;    // pong
+                          if (op == 0x8) throw new IOException("对端关闭");
+                          if (op == 0x1 || op == 0x0) {
+                              frag.append(new String(payload, StandardCharsets.UTF_8));
+                              if (fin && op == 0x1) {
+                                  String t = frag.toString();
+                                  frag.setLength(0);
+                                  try { sink.onText(t); } catch (Throwable ignored) { }
+                              }
+                          }
+                          if (System.currentTimeMillis() - lastPing > 25000) {
+                              lastPing = System.currentTimeMillis();
+                              sendFrame(0x9, new byte[0]);
+                          }
+                      }
+                  }
+
+                  private int readU16() throws IOException {
+                      byte[] a = readFully(2);
+                      return ((a[0] & 0xFF) << 8) | (a[1] & 0xFF);
+                  }
+
+                  private long readU64() throws IOException {
+                      byte[] a = readFully(8);
+                      long v = 0;
+                      for (byte x : a) v = (v << 8) | (x & 0xFF);
+                      return v;
+                  }
+
+                  private byte[] readFully(int n) throws IOException {
+                      byte[] b = new byte[n];
+                      int off = 0;
+                      while (off < n) {
+                          int r = in.read(b, off, n - off);
+                          if (r < 0) throw new IOException("读取中断");
+                          off += r;
+                      }
+                      return b;
+                  }
+
+                  synchronized void sendText(String s) {
+                      sendFrame(0x1, s.getBytes(StandardCharsets.UTF_8));
+                  }
+
+                  private synchronized void sendFrame(int op, byte[] payload) {
+                      try {
+                          if (out == null || closed) return;
+                          out.write(0x80 | op);
+                          int n = payload.length;
+                          if (n < 126) out.write(0x80 | n);
+                          else if (n < 65536) { out.write(0x80 | 126); out.write(n >> 8); out.write(n & 0xFF); }
+                          else {
+                              out.write(0x80 | 127);
+                              for (int i = 7; i >= 0; i--) out.write((int) ((n >>> (8 * i)) & 0xFF));
+                          }
+                          byte[] mask = new byte[4];
+                          rnd.nextBytes(mask);
+                          out.write(mask);
+                          for (int i = 0; i < n; i++) out.write(payload[i] ^ mask[i & 3]);
+                          out.flush();
+                      } catch (IOException e) {
+                          Log.w(TAG, "发送失败: " + e.getMessage());
+                          closeQuietly();
+                      }
+                  }
+
+                  void closeQuietly() {
+                      closed = true;
+                      try { if (socket != null) socket.close(); } catch (Exception ignored) { }
+                  }
+              }
+          }
+          SRC_EOF_10
+          cat > app/src/main/java/com/localchat/app/qq/QqConfigActivity.java <<'SRC_EOF_11'
+          package com.localchat.app.qq;
+
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+
+          import com.localchat.app.R;
+
+          /** LOCALCHAT_QQ_V32：OneBot 桥接配置页 */
+          public class QqConfigActivity extends AppCompatActivity implements QqBridge.Listener {
+
+              private EditText etUrl, etToken, etPrefix, etGroups, etMax;
+              private CheckBox cbPrivate, cbAt, cbAuto;
+              private TextView tvState;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setContentView(R.layout.activity_qq);
+                  etUrl = findViewById(R.id.etUrl);
+                  etToken = findViewById(R.id.etToken);
+                  etPrefix = findViewById(R.id.etPrefix);
+                  etGroups = findViewById(R.id.etGroups);
+                  etMax = findViewById(R.id.etMax);
+                  cbPrivate = findViewById(R.id.cbPrivate);
+                  cbAt = findViewById(R.id.cbAt);
+                  cbAuto = findViewById(R.id.cbAuto);
+                  tvState = findViewById(R.id.tvState);
+
+                  String[] c = QqBridge.get().readConfig(this);
+                  etUrl.setText(c[0]);
+                  etToken.setText(c[1]);
+                  etPrefix.setText(c[2]);
+                  etGroups.setText(c[3]);
+                  cbPrivate.setChecked(Boolean.parseBoolean(c[4]));
+                  cbAt.setChecked(Boolean.parseBoolean(c[5]));
+                  cbAuto.setChecked(Boolean.parseBoolean(c[6]));
+                  etMax.setText(c[7]);
+
+                  QqBridge.get().setListener(this);
+                  tvState.setText(QqBridge.get().isRunning() ? "运行中" : "未启动");
+
+                  ((Button) findViewById(R.id.btnSave)).setOnClickListener(v -> {
+                      save();
+                      Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+                  });
+                  ((Button) findViewById(R.id.btnQqStart)).setOnClickListener(v -> {
+                      save();
+                      QqBridge.get().start(getApplicationContext());
+                  });
+                  ((Button) findViewById(R.id.btnQqStop)).setOnClickListener(v -> QqBridge.get().stop());
+                  ((Button) findViewById(R.id.btnQqBack)).setOnClickListener(v -> finish());
+              }
+
+              private void save() {
+                  int cap;
+                  try { cap = Integer.parseInt(etMax.getText().toString().trim()); }
+                  catch (Exception e) { cap = 300; }
+                  QqBridge.get().save(this,
+                          etUrl.getText().toString().trim(),
+                          etToken.getText().toString().trim(),
+                          etPrefix.getText().toString().trim(),
+                          etGroups.getText().toString().trim(),
+                          cbPrivate.isChecked(), cbAt.isChecked(), cbAuto.isChecked(),
+                          Math.max(50, Math.min(1000, cap)));
+              }
+
+              @Override
+              public void onState(String s) {
+                  runOnUiThread(() -> tvState.setText(s));
+              }
+
+              @Override
+              protected void onDestroy() {
+                  QqBridge.get().setListener(null);
+                  super.onDestroy();
+              }
+          }
+          SRC_EOF_11
+          cat > app/src/main/res/layout/activity_qq.xml <<'RES_EOF_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_QQ_V32：OneBot 桥接配置 -->
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#0F1420"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="QQ 桥接 · v3.2"
+                      android:textSize="18sp"
+                      android:textStyle="bold"
+                      android:textColor="#F2F5FF"
+                      android:paddingBottom="4dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="本 App 不登录 QQ。请先在电脑/另一台手机运行 NapCat 或 LLOneBot（OneBot 11 正向 WebSocket）登录小号，再把地址填到下面。非官方协议端有风控风险，务必只用小号，避免群发与刷屏。"
+                      android:textSize="12sp"
+                      android:textColor="#8B93A8"
+                      android:lineSpacingExtra="3dp"
+                      android:paddingBottom="10dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="OneBot 正向 WS 地址"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etUrl"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="textUri"
+                      android:hint="ws://192.168.1.10:3001" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="Access Token（没设就留空）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etToken"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="触发前缀（留空则群里需要 @ 小号）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etPrefix"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text"
+                      android:hint="例如 /ai" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="群号白名单（逗号分隔，留空=所有群）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etGroups"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="单条回复最大字数（50~1000）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etMax"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textSize="13sp"
+                      android:inputType="number"
+                      android:text="300" />
+
+                  <CheckBox android:id="@+id/cbPrivate"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="允许私聊触发" android:textColor="#C7D0E8" android:textSize="13sp" />
+                  <CheckBox android:id="@+id/cbAt"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="群里仅响应 @" android:textColor="#C7D0E8" android:textSize="13sp" />
+                  <CheckBox android:id="@+id/cbAuto"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="打开 App 时自动连接" android:textColor="#C7D0E8" android:textSize="13sp" />
+
+                  <TextView
+                      android:id="@+id/tvState"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="10dp"
+                      android:paddingBottom="10dp"
+                      android:text="未启动"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8"
+                      android:fontFamily="monospace" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal">
+                      <Button android:id="@+id/btnSave"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:text="保存" android:textSize="13sp" />
+                      <Button android:id="@+id/btnQqStart"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:layout_marginStart="6dp" android:text="启动" android:textSize="13sp" />
+                      <Button android:id="@+id/btnQqStop"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:layout_marginStart="6dp" android:text="停止" android:textSize="13sp" />
+                  </LinearLayout>
+
+                  <Button android:id="@+id/btnQqBack"
+                      android:layout_width="match_parent" android:layout_height="44dp"
+                      android:text="返回聊天" android:textSize="13sp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="10dp"
+                      android:text="提示：本地模型纯 CPU 生成较慢，消息会串行排队（最多 20 条）。App 需保持在后台存活；锁屏过久可能被系统回收。"
+                      android:textSize="11sp"
+                      android:textColor="#6B748F"
+                      android:lineSpacingExtra="3dp" />
+              </LinearLayout>
+          </ScrollView>
+          RES_EOF_9
+
 
           # ---- 8. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
           cat > app/src/main/java/com/localchat/app/util/ModelImporter.java <<'SRC_EOF_8'
@@ -1831,6 +2613,26 @@ jobs:
               print("DebugActivity already registered")
           PY
 
+          # ---- 13. 注册 QQ 配置页 + 网络权限（幂等） ----
+          python3 - <<'PY'
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          if "LOCALCHAT_QQ_V32" not in s:
+              perm = ('    <!-- LOCALCHAT_QQ_V32 -->\n'
+                      '    <uses-permission android:name="android.permission.INTERNET" />\n'
+                      '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n')
+              assert "<manifest" in s and "<application" in s, "Manifest 结构异常"
+              s = s.replace("<application", perm + "\n    <application", 1)
+              s = s.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+              act = ('        <!-- LOCALCHAT_QQ_V32 -->\n'
+                     '        <activity android:name=".qq.QqConfigActivity" android:exported="false" />\n')
+              s = s.replace("</application>", act + "    </application>", 1)
+              open(p, "w").write(s)
+              print("QQ bridge registered")
+          else:
+              print("QQ bridge already registered")
+          PY
+
           # ---- 8. CMake：关掉 llama.cpp 的 tools/common/tests ----
           python3 - <<'PY'
           p = "app/src/main/jni/CMakeLists.txt"
@@ -1857,11 +2659,11 @@ jobs:
               print("CMake already patched")
           PY
 
-          echo "=== v3.1 源码注入完成 ==="
+          echo "=== v3.2 源码注入完成 ==="
           grep -n "versionCode\|versionName" app/build.gradle
           grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
 
-      - name: Verify v3.1 patch
+      - name: Verify v3.2 patch
         run: |
           set -e
           JNI=app/src/main/jni/llama_jni.cpp
@@ -1878,9 +2680,9 @@ jobs:
           grep -n "mparams.use_mmap     = true" "$JNI" && echo "OK: mmap 已恢复" || { echo "::error::mmap 未修复"; exit 1; }
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
-          echo "--- 版本号 2.7.1 ---"
-          grep -n 'versionCode 31' app/build.gradle
-          grep -n 'versionName "3.1"' app/build.gradle
+          echo "--- 版本号 3.2 ---"
+          grep -n 'versionCode 32' app/build.gradle
+          grep -n 'versionName "3.2"' app/build.gradle
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::仍会进 thinking 模式"; exit 1; }
@@ -1910,6 +2712,19 @@ jobs:
             && echo "OK: Activity 已注册" || { echo "::error::未注册 Activity"; exit 1; }
           grep -n "@+id/btnDebug" app/src/main/res/layout/activity_main.xml \
             && echo "OK: 顶栏调试入口" || { echo "::error::入口缺失"; exit 1; }
+          echo "--- k. v3.2 OneBot QQ 桥接 ---"
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/java/com/localchat/app/qq/QqBridge.java \
+            && echo "OK: 桥接源码" || { echo "::error::桥接源码缺失"; exit 1; }
+          grep -n '"action", "send_msg"' app/src/main/java/com/localchat/app/qq/QqBridge.java \
+            && echo "OK: send_msg 回消息" || { echo "::error::未接发消息 API"; exit 1; }
+          grep -n "Sec-WebSocket-Version: 13" app/src/main/java/com/localchat/app/qq/QqBridge.java \
+            && echo "OK: WS 客户端" || { echo "::error::WS 客户端缺失"; exit 1; }
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/AndroidManifest.xml \
+            && echo "OK: 权限与页面已注册" || { echo "::error::未注册"; exit 1; }
+          grep -n "@+id/btnQq" app/src/main/res/layout/activity_main.xml \
+            && echo "OK: 顶栏 QQ 入口" || { echo "::error::入口缺失"; exit 1; }
+          grep -n "QqBridge.get().bind(engine)" app/src/main/java/com/localchat/app/ui/MainActivity.java \
+            && echo "OK: 引擎已绑定" || { echo "::error::未绑定引擎"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java
           grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
@@ -1958,15 +2773,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v3.1
+      - name: Rename APK to v3.2
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.1.apk
-          ls -la LocalChat-v3.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.2.apk
+          ls -la LocalChat-v3.2.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v3.1
-          path: LocalChat-v3.1.apk
+          name: LocalChat-v3.2
+          path: LocalChat-v3.2.apk
           if-no-files-found: error
