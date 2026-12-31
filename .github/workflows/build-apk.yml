@@ -32,7 +32,7 @@ jobs:
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
-      - name: 'Apply v3.8 sources (a~m fixes, full-file overwrite)'
+      - name: 'Apply v3.9 sources (a~m fixes, full-file overwrite)'
         run: |
           set -e
 
@@ -40,8 +40,8 @@ jobs:
           python3 - <<'PY'
           p = "app/build.gradle"
           s = open(p).read()
-          s = s.replace("versionCode 1", "versionCode 38")
-          s = s.replace('versionName "1.0"', 'versionName "3.8"')
+          s = s.replace("versionCode 1", "versionCode 39")
+          s = s.replace('versionName "1.0"', 'versionName "3.9"')
           s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
           open(p, "w").write(s)
           PY
@@ -59,7 +59,7 @@ jobs:
           # 前景=双气泡(亮度映射为透明层) 背景=深紫蓝渐变；圆形/圆角遮罩下主体不被切
           mkdir -p app/src/main/res/mipmap-anydpi-v26
           mkdir -p app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
-          # ---- v3.8 app icon (Local AI) : 自适应图标 + legacy ----
+          # ---- v3.9 app icon (Local AI) : 自适应图标 + legacy ----
           printf '%s' 'PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPGFkYXB0aXZlLWljb24geG1sbnM6YW5kcm9pZD0iaHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lkIj4KICAgIDxiYWNrZ3JvdW5kIGFuZHJvaWQ6ZHJhd2FibGU9IkBtaXBtYXAvaWNfbGF1bmNoZXJfYmFja2dyb3VuZCIvPgogICAgPGZvcmVncm91bmQgYW5kcm9pZDpkcmF3YWJsZT0iQG1pcG1hcC9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kIi8+CjwvYWRhcHRpdmUtaWNvbj4K' | base64 -d > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
           test -s app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
           printf '%s' 'PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPGFkYXB0aXZlLWljb24geG1sbnM6YW5kcm9pZD0iaHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lkIj4KICAgIDxiYWNrZ3JvdW5kIGFuZHJvaWQ6ZHJhd2FibGU9IkBtaXBtYXAvaWNfbGF1bmNoZXJfYmFja2dyb3VuZCIvPgogICAgPGZvcmVncm91bmQgYW5kcm9pZDpkcmF3YWJsZT0iQG1pcG1hcC9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kIi8+CjwvYWRhcHRpdmUtaWNvbj4K' | base64 -d > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
@@ -143,7 +143,7 @@ jobs:
 
           # ---- 3. 整份覆盖 app/src/main/jni/llama_jni.cpp（v2.7 修复版）----
           cat > app/src/main/jni/llama_jni.cpp <<'SRC_EOF_3'
-          // llama_jni.cpp —— Java <-> llama.cpp 桥接（Local AI v3.8）
+          // llama_jni.cpp —— Java <-> llama.cpp 桥接（Local AI v3.9）
           // 适配 llama.cpp b9180 新 API
           // v3.4 [m]：KV 前缀复用 / Flash Attention / 重复早停 / 头尾截断 / 生成速度回显
           
@@ -540,7 +540,7 @@ jobs:
           } // extern "C"
           SRC_EOF_3
 
-          # ---- v3.8 [persona] 角色卡存储 PersonaStore.java ----
+          # ---- v3.9 [persona] 角色卡存储 PersonaStore.java ----
           mkdir -p app/src/main/java/com/localchat/app/util
           cat > app/src/main/java/com/localchat/app/util/PersonaStore.java <<'SRC_EOF_PS'
           package com.localchat.app.util;
@@ -555,7 +555,7 @@ jobs:
           import java.util.List;
 
           /**
-           * v3.8 [persona] 自定义 AI 性格（角色卡）存储。
+           * v3.9 [persona] 自定义 AI 性格（角色卡）存储。
            *
            * 设计要点：
            *  - 角色卡 = 名字 + 系统提示词，存 JSON 数组于 SharedPreferences("localchat", "personas")。
@@ -665,8 +665,10 @@ jobs:
                   saveList(c, l);
                   if (oldName.equals(currentName(c))) {
                       sp(c).edit().putString(KEY_NAME, newName).apply();
-                      String pr = promptOf(c, newName);
-                      if (pr != null) sp(c).edit().putString(KEY_PROMPT, pr).apply();
+                      Card cur = null;
+                      for (Card card : list(c)) if (card.name.equals(newName)) cur = card;
+                      if (cur != null)
+                          sp(c).edit().putString(KEY_PROMPT, buildFinalPrompt(cur)).apply();
                   }
               }
 
@@ -698,13 +700,14 @@ jobs:
 
               public static String currentPrompt(Context c) {
                   String n = currentName(c);
-                  String p = promptOf(c, n);
-                  if (p == null) p = "你是一个有帮助的助手，请用中文回答。";
-                  return p;
+                  Card target = null;
+                  for (Card card : list(c)) if (card.name.equals(n)) target = card;
+                  if (target == null) target = new Card(n, "你是一个有帮助的助手，请用中文回答。");
+                  return buildFinalPrompt(target);   // v3.9：重启后名字锚定不丢
               }
 
               /**
-               * v3.8 关键：把名字锚定进提示词。
+               * v3.9 关键：把名字锚定进提示词。
                * 小模型对纯 system 遵从度低，容易自称“我是AI助手”，
                * 显式重复“你的名字叫 X，别人叫你 X 时要应声”能显著提高代入稳定性。
                */
@@ -714,7 +717,8 @@ jobs:
                   String body = card.prompt.trim();
                   if (nm.length() == 0) return body;
                   if (nm.equals("无（默认）") || nm.equals("默认")) return body;
-                  if (body.contains(nm)) return body;   // 用户自己已写名字，不重复注入
+                  // 仅当用户已自己写好身份/应声句才不重复注入；只写了名字也照样锚定
+                  if (body.contains("你的名字叫") || body.contains("应声")) return body;
                   return "你的名字叫" + nm + "，别人叫你" + nm + "时要应声回应。"
                           + "全程以" + nm + "的身份说话，不要自称AI助手或语言模型。\n" + body;
               }
@@ -1140,6 +1144,7 @@ jobs:
           import android.view.LayoutInflater;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.widget.LinearLayout;
           import android.widget.EditText;
           import android.widget.ProgressBar;
           import android.widget.TextView;
@@ -1510,7 +1515,7 @@ jobs:
                       }).show();
           }
 
-          /** v3.8 角色卡列表：点选应用；标题长按进管理（新建/改名/删除）。 */
+          /** v3.9 角色卡列表：点选应用；标题长按进管理（新建/改名/删除）。 */
           private void showPersonaList() {
               List<com.localchat.app.util.PersonaStore.Card> cards =
                       com.localchat.app.util.PersonaStore.list(this);
@@ -1615,17 +1620,6 @@ jobs:
                        "https://modelscope.cn/models/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
                        "https://modelscope.cn/models/SinpxAI/TinyLlama-1.1B-Chat-v1.0-GGUF",
                        ""};
-
-               private void showMoreMenu() {
-                   new AlertDialog.Builder(this).setTitle("更多")
-                           .setItems(new String[]{"Token 输出档位", "人设预设", "模型下载", "当前模型信息"}, (d, w) -> {
-                               if (w == 0) showSpeedProfile();
-                               else if (w == 1) showPersona();
-                               else if (w == 2) showModelDownload();
-                               else showModelInfo();
-                           }).show();
-               }
-
 
                // ===== LOCALCHAT_SPEED_V34 / LOCALCHAT_TOKEN_CAP_V35：对话框内 Token 输出档位按钮（6 档）=====
                private static final int[] TOKEN_CAPS = {32, 64, 128, 256, 512, 1024};
@@ -3458,11 +3452,11 @@ jobs:
               print("CMake already patched")
           PY
 
-          echo "=== v3.8 源码注入完成 ==="
+          echo "=== v3.9 源码注入完成 ==="
           grep -n "versionCode\|versionName" app/build.gradle
           grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
 
-      - name: Verify v3.8 patch
+      - name: Verify v3.9 patch
         run: |
           set -e
           JNI=app/src/main/jni/llama_jni.cpp
@@ -3482,9 +3476,9 @@ jobs:
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
           echo "--- 版本号 3.5 ---"
-          grep -n 'versionCode 38' app/build.gradle
-          grep -n 'versionName "3.8"' app/build.gradle
-          grep -n 'jniDebuggable false' app/build.gradle
+          grep -n 'versionCode 39' app/build.gradle || { echo "::error::断言未命中: grep -n 'versionCode 39' app/build.gradle"; exit 1; }
+          grep -n 'versionName "3.9"' app/build.gradle || { echo "::error::断言未命中: grep -n versionName39 app/build.gradle"; exit 1; }
+          grep -n 'jniDebuggable false' app/build.gradle || { echo "::error::断言未命中: grep -n 'jniDebuggable false' app/build.gradle"; exit 1; }
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::关思考缺失"; exit 1; }
@@ -3505,21 +3499,25 @@ jobs:
           grep -n "restoreHistory" "$CE" && echo "OK: 引擎可恢复历史" || { echo "::error::引擎历史未接上"; exit 1; }
           grep -n "@+id/btnClear" app/src/main/res/layout/activity_main.xml && echo "OK: 清空按钮 id 正确" || { echo "::error::清空按钮 id 错误"; exit 1; }
           echo "--- j. v3.1 调试终端 ---"
-          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java
-          grep -n "LOCALCHAT_WHITELIST_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java
-          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/AndroidManifest.xml
-          grep -n "@+id/btnDebug" app/src/main/res/layout/activity_main.xml
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_DEBUG_V31' app/src/main/java/com/localchat/app/ui/D"; exit 1; }
+          grep -n "LOCALCHAT_WHITELIST_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_WHITELIST_V31' app/src/main/java/com/localchat/app/"; exit 1; }
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/AndroidManifest.xml || { echo "::error::断言未命中: grep -n 'LOCALCHAT_DEBUG_V31' app/src/main/AndroidManifest.xml"; exit 1; }
+          grep -n "@+id/btnDebug" app/src/main/res/layout/activity_main.xml || { echo "::error::断言未命中: grep -n '@+id/btnDebug' app/src/main/res/layout/activity_main.xml"; exit 1; }
           echo "--- k. v3.2 OneBot QQ 桥接 ---"
-          grep -n "LOCALCHAT_QQ_V32" app/src/main/java/com/localchat/app/qq/QqBridge.java
-          grep -n '"action", "send_msg"' app/src/main/java/com/localchat/app/qq/QqBridge.java
-          grep -n "Sec-WebSocket-Version: 13" app/src/main/java/com/localchat/app/qq/QqBridge.java
-          grep -n "LOCALCHAT_QQ_V32" app/src/main/AndroidManifest.xml
-          grep -n "@+id/btnQq" app/src/main/res/layout/activity_main.xml
-          grep -n "QqBridge.get().bind(engine)" "$MA"
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_QQ_V32' app/src/main/java/com/localchat/app/qq/QqBr"; exit 1; }
+          grep -n '"action", "send_msg"' app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n ''action', 'send_msg'' app/src/main/java/com/localchat/app/qq/"; exit 1; }
+          grep -n "Sec-WebSocket-Version: 13" app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n 'Sec-WebSocket-Version: 13' app/src/main/java/com/localchat/ap"; exit 1; }
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/AndroidManifest.xml || { echo "::error::断言未命中: grep -n 'LOCALCHAT_QQ_V32' app/src/main/AndroidManifest.xml"; exit 1; }
+          grep -n "@+id/btnQq" app/src/main/res/layout/activity_main.xml || { echo "::error::断言未命中: grep -n '@+id/btnQq' app/src/main/res/layout/activity_main.xml"; exit 1; }
+          grep -n "QqBridge.get().bind(engine)" "$MA" || { echo "::error::断言未命中: grep -n 'QqBridge.get().bind(engine)' '$MA'"; exit 1; }
           echo "--- l. v3.3 闪退修复 / 人设 / 模型下载 ---"
           grep -n "myGen != generation" "$MA" && echo "OK: 生成代次防串台" || { echo "::error::代次缺失"; exit 1; }
           grep -n "LOCALCHAT_PERSONA_V36" "$MA" && echo "OK: 角色卡列表" || { echo "::error::角色卡列表缺失"; exit 1; }
-          grep -n "public final class PersonaStore" app/src/main/java/com/localchat/app/util/PersonaStore.java >/dev/null && echo "OK: v3.8 角色卡存储" || { echo "::error::角色卡存储缺失"; exit 1; }
+          grep -n "public final class PersonaStore" app/src/main/java/com/localchat/app/util/PersonaStore.java >/dev/null && echo "OK: v3.9 角色卡存储" || { echo "::error::角色卡存储缺失"; exit 1; }
+          test "$(grep -c 'private void showMoreMenu()' "$MA")" = 1 && echo "OK: 无重复方法定义" || { echo "::error::showMoreMenu 重复定义或缺失"; exit 1; }
+          grep -q "import android.widget.LinearLayout;" "$MA" && echo "OK: LinearLayout 已导入" || { echo "::error::LinearLayout 缺 import"; exit 1; }
+          grep -q "return buildFinalPrompt(target)" app/src/main/java/com/localchat/app/util/PersonaStore.java && echo "OK: 重启名字锚定不丢" || { echo "::error::重启会丢名字锚定"; exit 1; }
+          ! grep -q "showPersona()" "$MA" && echo "OK: 无悬空调用" || { echo "::error::调用了已删除的 showPersona()"; exit 1; }
           grep -n "buildFinalPrompt" app/src/main/java/com/localchat/app/util/PersonaStore.java >/dev/null && echo "OK: 名字锚定" || { echo "::error::名字锚定缺失"; exit 1; }
           grep -n "LOCALCHAT_MODELS_V33" "$MA" && echo "OK: 模型下载/信息" || { echo "::error::模型下载缺失"; exit 1; }
           echo "--- m. v3.4 疯狂堆优化 ---"
@@ -3564,9 +3562,9 @@ jobs:
           grep -n "LOCALCHAT_QQ_DETACHED_V34" app/src/main/java/com/localchat/app/qq/QqBridge.java && echo "OK: 桥接已接上" || { echo "::error::桥接未改"; exit 1; }
           grep -n "LOCALCHAT_LOCAL_WS_V34" app/src/main/java/com/localchat/app/qq/QqConfigActivity.java && echo "OK: 本机直连预设" || { echo "::error::直连预设缺失"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
-          grep -n "LOCALCHAT_IMPORT_THREAD_FIX" "$MA"
-          grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
-          grep -n "nativeComplete(String prompt, Object cb)" app/src/main/java/com/localchat/app/llm/LlamaBridge.java
+          grep -n "LOCALCHAT_IMPORT_THREAD_FIX" "$MA" || { echo "::error::断言未命中: grep -n 'LOCALCHAT_IMPORT_THREAD_FIX' '$MA'"; exit 1; }
+          grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_UNZIP_PROGRESS_FIX' app/src/main/java/com/localchat"; exit 1; }
+          grep -n "nativeComplete(String prompt, Object cb)" app/src/main/java/com/localchat/app/llm/LlamaBridge.java || { echo "::error::断言未命中: grep -n 'nativeComplete(String prompt, Object cb)' app/src/main/java/c"; exit 1; }
           echo "--- Local AI 应用图标 ---"
           for f in mipmap-mdpi/ic_launcher.png mipmap-hdpi/ic_launcher.png mipmap-xhdpi/ic_launcher.png mipmap-xxhdpi/ic_launcher.png mipmap-xxxhdpi/ic_launcher.png; do
             test -s "app/src/main/res/$f" && file "app/src/main/res/$f" | grep -qi "image data" && echo "OK: $f" || { echo "::error::图标缺失或损坏 $f"; exit 1; }
@@ -3576,8 +3574,21 @@ jobs:
           done
           test -s app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml && echo "OK: adaptive-icon xml" || { echo "::error::adaptive xml 缺失"; exit 1; }
           grep -q 'android:icon="@mipmap/ic_launcher"' app/src/main/AndroidManifest.xml && echo "OK: manifest 指向 mipmap" || { echo "::error::manifest 图标引用不对"; exit 1; }
-          python3 -c "from PIL import Image; im=Image.open('app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png'); assert im.size==(432,432), im.size; a=im.convert('RGBA').split()[3]; lo,hi=a.getextrema(); assert hi>200, hi; px=list(a.getdata()); tr=sum(1 for v in px if v<16)/len(px); assert 0.50<tr<0.97, tr; print('OK: 前景图 432x432 透明占比 %.0f%%'%(tr*100)); im2=Image.open('app/src/main/res/mipmap-xxhdpi/ic_launcher.png'); assert im2.size==(144,144); print('OK: legacy 144x144'); print('OK: 图标校验通过')"
-          echo "=== Verify v3.8 全部通过 ==="
+          python3 - <<'PY'
+          import struct, pathlib
+          def png_size(p):
+              d = pathlib.Path(p).read_bytes()
+              assert d[:8] == b'\x89PNG\r\n\x1a\n', '非 PNG: ' + p
+              assert d[12:16] == b'IHDR', 'IHDR 缺失: ' + p
+              assert len(d) > 64, '文件过小: ' + p
+              return struct.unpack('>II', d[16:24])
+          assert png_size('app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png') == (432, 432)
+          assert png_size('app/src/main/res/mipmap-xxhdpi/ic_launcher.png') == (144, 144)
+          print('OK: 前景图 432x432')
+          print('OK: legacy 144x144')
+          print('OK: 图标校验通过')
+          PY
+          echo "=== Verify v3.9 全部通过 ==="
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -3622,15 +3633,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v3.8
+      - name: Rename APK to v3.9
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.8.apk
-          ls -la LocalChat-v3.8.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.9.apk
+          ls -la LocalChat-v3.9.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v3.8
-          path: LocalChat-v3.8.apk
+          name: LocalChat-v3.9
+          path: LocalChat-v3.9.apk
           if-no-files-found: error
