@@ -32,7 +32,7 @@ jobs:
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
-      - name: 'Apply v2.7 sources (a~f fixes, full-file overwrite)'
+      - name: 'Apply v2.7.1 sources (a~g fixes, full-file overwrite)'
         run: |
           set -e
 
@@ -251,12 +251,27 @@ jobs:
                   int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
                   if (n > 0) {
                       out.append(buf, n);
-                      // [d] 把"到目前为止的完整回答"推给 UI，实现逐字输出
+                      // [g] 只推完整的 UTF-8 前缀：中文可能被拆成多个 token，
+                      //     NewStringUTF 遇到半个字符会出错，进而让流式永久断掉
                       if (jCb && mid) {
-                          jstring jp = env->NewStringUTF(out.c_str());
-                          env->CallVoidMethod(jCb, mid, jp);
-                          env->DeleteLocalRef(jp);
-                          if (env->ExceptionCheck()) { env->ExceptionClear(); mid = nullptr; }
+                          size_t safe = out.size();
+                          // 回退掉尾部所有 continuation byte，定位到 lead byte
+                          while (safe > 0 && ((unsigned char) out[safe - 1] & 0xC0) == 0x80) --safe;
+                          if (safe > 0) {
+                              unsigned char c = (unsigned char) out[safe - 1];
+                              size_t need = (c & 0xF0) == 0xF0 ? 4 :
+                                            (c & 0xE0) == 0xE0 ? 3 :
+                                            (c & 0xC0) == 0xC0 ? 2 : 1;
+                              if (safe - 1 + need > out.size()) --safe;  // lead byte 还没收齐
+                          }
+                          if (safe > 0) {
+                              std::string view = out.substr(0, safe);
+                              jstring jp = env->NewStringUTF(view.c_str());
+                              env->CallVoidMethod(jCb, mid, jp);
+                              env->DeleteLocalRef(jp);
+                              // [g] 只清异常，绝不清 mid，否则后面所有 token 都不再推流
+                              if (env->ExceptionCheck()) env->ExceptionClear();
+                          }
                       }
                   }
                   if ((i & 7) == 0) LOGD("gen step %d", i);
@@ -294,8 +309,107 @@ jobs:
           } // extern "C"
           SRC_EOF_3
 
-          # ---- 4. 整份覆盖 app/src/main/java/com/localchat/app/llm/LlamaBridge.java（v2.7 修复版）----
-          cat > app/src/main/java/com/localchat/app/llm/LlamaBridge.java <<'SRC_EOF_4'
+          # ---- 4. 整份覆盖 app/src/main/java/com/localchat/app/util/PromptBuilder.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/util/PromptBuilder.java <<'SRC_EOF_4'
+          package com.localchat.app.util;
+          
+          import com.localchat.app.model.ChatMessage;
+          
+          import java.util.List;
+          
+          /**
+           * 按不同 chat template 把消息列表拼成模型 prompt。
+           * 常见模板：ChatML、Llama2、Alpaca；none 则只做简单拼接。
+           */
+          public class PromptBuilder {
+          
+              public static String build(String template, String systemPrompt, List<ChatMessage> msgs) {
+                  if (template == null) template = "chatml";
+                  switch (template.toLowerCase()) {
+                      case "chatml":
+                          return chatml(systemPrompt, msgs);
+                      case "llama2":
+                          return llama2(systemPrompt, msgs);
+                      case "alpaca":
+                          return alpaca(systemPrompt, msgs);
+                      default:
+                          return plain(systemPrompt, msgs);
+                  }
+              }
+          
+              private static String chatml(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) {
+                      sb.append("<|im_start|>system\n").append(sys).append("<|im_end|>\n");
+                  }
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      String role = m.isUser() ? "user" : "assistant";
+                      sb.append("<|im_start|>").append(role).append("\n")
+                              .append(m.content == null ? "" : m.content.trim())
+                              .append("<|im_end|>\n");
+                  }
+                  sb.append("<|im_start|>assistant\n");
+                  // LOCALCHAT_NOTHINK_FIX: 预填空思考块，严格阻止 Qwen3.5 生成 <think> 推理段
+                  // Qwen3.5 不支持 /no_think 软开关，且本 App 手写 chatml 不走 Jinja 模板，
+                  // enable_thinking=false 无处可传；预填 <think></think> 是官方给的无状态硬办法。
+                  sb.append("<think>\n\n</think>\n\n");
+                  return sb.toString();
+              }
+          
+              private static String llama2(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("<s>");
+                  if (sys != null && !sys.isEmpty()) {
+                      sb.append("[INST] <<SYS>>\n").append(sys).append("\n<</SYS>>\n\n");
+                  } else {
+                      sb.append("[INST] ");
+                  }
+                  boolean first = true;
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      if (m.isUser()) {
+                          if (!first) sb.append("[INST] ");
+                          sb.append(m.content == null ? "" : m.content.trim()).append(" [/INST] ");
+                          first = false;
+                      } else {
+                          sb.append(m.content == null ? "" : m.content.trim()).append(" </s><s> ");
+                      }
+                  }
+                  return sb.toString();
+              }
+          
+              private static String alpaca(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) sb.append(sys).append("\n\n");
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      if (m.isUser()) {
+                          sb.append("### Instruction:\n").append(m.content == null ? "" : m.content.trim()).append("\n\n");
+                      } else {
+                          sb.append("### Response:\n").append(m.content == null ? "" : m.content.trim()).append("\n\n");
+                      }
+                  }
+                  sb.append("### Response:\n");
+                  return sb.toString();
+              }
+          
+              private static String plain(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) sb.append(sys).append("\n\n");
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      String who = m.isUser() ? "用户" : "助手";
+                      sb.append(who).append("：").append(m.content == null ? "" : m.content.trim()).append("\n");
+                  }
+                  sb.append("助手：");
+                  return sb.toString();
+              }
+          }
+          SRC_EOF_4
+
+          # ---- 5. 整份覆盖 app/src/main/java/com/localchat/app/llm/LlamaBridge.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/llm/LlamaBridge.java <<'SRC_EOF_5'
           package com.localchat.app.llm;
           
           /**
@@ -351,10 +465,10 @@ jobs:
                   return loaded;
               }
           }
-          SRC_EOF_4
+          SRC_EOF_5
 
-          # ---- 5. 整份覆盖 app/src/main/java/com/localchat/app/llm/ChatEngine.java（v2.7 修复版）----
-          cat > app/src/main/java/com/localchat/app/llm/ChatEngine.java <<'SRC_EOF_5'
+          # ---- 6. 整份覆盖 app/src/main/java/com/localchat/app/llm/ChatEngine.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/llm/ChatEngine.java <<'SRC_EOF_6'
           package com.localchat.app.llm;
           
           import android.os.Handler;
@@ -499,10 +613,10 @@ jobs:
                   return meta;
               }
           }
-          SRC_EOF_5
+          SRC_EOF_6
 
-          # ---- 6. 整份覆盖 app/src/main/java/com/localchat/app/ui/MainActivity.java（v2.7 修复版）----
-          cat > app/src/main/java/com/localchat/app/ui/MainActivity.java <<'SRC_EOF_6'
+          # ---- 7. 整份覆盖 app/src/main/java/com/localchat/app/ui/MainActivity.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/ui/MainActivity.java <<'SRC_EOF_7'
           package com.localchat.app.ui;
           
           import android.Manifest;
@@ -859,10 +973,10 @@ jobs:
                   }
               }
           }
-          SRC_EOF_6
+          SRC_EOF_7
 
-          # ---- 7. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
-          cat > app/src/main/java/com/localchat/app/util/ModelImporter.java <<'SRC_EOF_7'
+          # ---- 8. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/util/ModelImporter.java <<'SRC_EOF_8'
           package com.localchat.app.util;
           
           import android.content.Context;
@@ -1052,7 +1166,7 @@ jobs:
                   return list;
               }
           }
-          SRC_EOF_7
+          SRC_EOF_8
 
           # ---- 8. CMake：关掉 llama.cpp 的 tools/common/tests ----
           python3 - <<'PY'
@@ -1080,11 +1194,11 @@ jobs:
               print("CMake already patched")
           PY
 
-          echo "=== v2.7 源码注入完成 ==="
+          echo "=== v2.7.1 源码注入完成 ==="
           grep -n "versionCode\|versionName" app/build.gradle
           grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
 
-      - name: Verify v2.7 patch
+      - name: Verify v2.7.1 patch
         run: |
           set -e
           JNI=app/src/main/jni/llama_jni.cpp
@@ -1102,8 +1216,12 @@ jobs:
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
           echo "--- 版本号 2.7 ---"
-          grep -n 'versionCode 27' app/build.gradle
-          grep -n 'versionName "2.7"' app/build.gradle
+          grep -n 'versionCode 28' app/build.gradle
+          grep -n 'versionName "2.7.1"' app/build.gradle
+          echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
+          grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
+            && echo "OK: 已预填空思考块" || { echo "::error::仍会进 thinking 模式"; exit 1; }
+          grep -n "只推完整的 UTF-8 前缀" "$JNI" && echo "OK: 流式不会因半个字符断掉" || { echo "::error::流式 UTF-8 未加固"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java
           grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
@@ -1152,15 +1270,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v2.7
+      - name: Rename APK to v2.7.1
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v2.7.apk
-          ls -la LocalChat-v2.7.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v2.7.1.apk
+          ls -la LocalChat-v2.7.1.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v2.7
-          path: LocalChat-v2.7.apk
+          name: LocalChat-v2.7.1
+          path: LocalChat-v2.7.1.apk
           if-no-files-found: error
