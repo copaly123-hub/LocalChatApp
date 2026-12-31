@@ -40,8 +40,8 @@ jobs:
           python3 - <<'PY'
           p = "app/build.gradle"
           s = open(p).read()
-          s = s.replace("versionCode 1", "versionCode 34")
-          s = s.replace('versionName "1.0"', 'versionName "3.4"')
+          s = s.replace("versionCode 1", "versionCode 35")
+          s = s.replace('versionName "1.0"', 'versionName "3.5"')
           s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
           open(p, "w").write(s)
           PY
@@ -54,6 +54,23 @@ jobs:
           open(p, "w").write(s)
           PY
           grep -n "jniDebuggable" app/build.gradle
+
+          # ---- 1b. LOCALCHAT_APPNAME_V35：桌面/标题显示名改 Local AI ----
+          python3 - <<'PY'
+          import re, os
+          p = "app/src/main/res/values/strings.xml"
+          os.makedirs(os.path.dirname(p), exist_ok=True)
+          s = open(p).read() if os.path.exists(p) else "<resources>\n</resources>\n"
+          if re.search(r'<string name="app_name">', s):
+              s = re.sub(r'<string name="app_name">.*?</string>',
+                         '<string name="app_name">Local AI</string>', s)
+          else:
+              s = s.replace("</resources>",
+                            '    <string name="app_name">Local AI</string>\n</resources>')
+          open(p, "w").write(s)
+          print("app_name ->", re.search(r'<string name="app_name">(.*?)</string>', s).group(1))
+          PY
+          grep -n 'app_name' app/src/main/res/values/strings.xml
 
           # ---- 2. llama_compat.h（b9180 已移除 llama_batch_add）----
           cat > app/src/main/jni/llama_compat.h <<'LC_EOF'
@@ -76,7 +93,7 @@ jobs:
 
           # ---- 3. 整份覆盖 app/src/main/jni/llama_jni.cpp（v2.7 修复版）----
           cat > app/src/main/jni/llama_jni.cpp <<'SRC_EOF_3'
-          // llama_jni.cpp —— Java <-> llama.cpp 桥接（LocalChat v3.4）
+          // llama_jni.cpp —— Java <-> llama.cpp 桥接（Local AI v3.5）
           // 适配 llama.cpp b9180 新 API
           // v3.4 [m]：KV 前缀复用 / Flash Attention / 重复早停 / 头尾截断 / 生成速度回显
           
@@ -84,6 +101,7 @@ jobs:
           #include <string>
           #include <vector>
           #include <mutex>
+          #include <atomic>
           #include <cstring>
           #include <chrono>
           #include <android/log.h>
@@ -120,6 +138,29 @@ jobs:
               }
               return o;
           }
+
+          /* LOCALCHAT_V35_THINK_LEAK: chunk 级去模板残留。
+             整段 clean() 只作用于最终文本，onToken 推给 UI 的碎片里
+             <think>/<|im_end|> 会直接漏进气泡，表现为开头出现
+             “我好，什么都没有知道!。”这类残句 */
+          static std::string strip_template_tokens(const std::string & in) {
+              static const char * kTags[] = {
+                  "<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>",
+                  "<think>", "</think>", "<thinking>", "</thinking>",
+                  "<|system|>", "<|user|>", "<|assistant|>", "[INST]", "[/INST]", "</s>"
+              };
+              std::string r;
+              r.reserve(in.size());
+              for (size_t i = 0; i < in.size(); ) {
+                  bool hit = false;
+                  for (size_t t = 0; t < sizeof(kTags)/sizeof(kTags[0]); ++t) {
+                      const size_t tl = std::strlen(kTags[t]);
+                      if (in.compare(i, tl, kTags[t]) == 0) { i += tl; hit = true; break; }
+                  }
+                  if (!hit) r.push_back(in[i++]);
+              }
+              return r;
+          }
           
           // [m] 小模型容易车轱辘话：末尾 16 字节片段出现 3 次就停，省下几百步 decode
           static bool repeated_tail(const std::string & s) {
@@ -134,6 +175,9 @@ jobs:
           static llama_model   *g_model = nullptr;
           static llama_context *g_ctx   = nullptr;
           static std::mutex     g_mutex;
+          /* LOCALCHAT_CANCEL_V35：切模型时打断正在跑的 decode，
+             否则旧生成占着 g_mutex + exec 单线程，新模型加载和发送全排队 → 一直不出字 */
+          static std::atomic<bool> g_cancel{false};
           
           // [m] KV cache 中已 decode 的 token 序列（pos 0..size-1），用于跨轮前缀复用
           static std::vector<llama_token> g_prefix;
@@ -141,6 +185,11 @@ jobs:
           static float g_temperature = 0.8f;
           static int   g_top_k       = 40;
           static float g_top_p       = 0.9f;
+          /* LOCALCHAT_V35_ANTILOOP 复读抑制参数（1.15/64 为小模型通用安全值） */
+          static float g_penalty         = 1.15f;
+          static int   g_penalty_last_n  = 64;
+          static float g_penalty_freq    = 0.0f;
+          static float g_penalty_present = 0.0f;
           static int   g_max_tokens  = 512;
           
           extern "C" {
@@ -150,7 +199,10 @@ jobs:
                   JNIEnv *env, jobject /*thiz*/, jstring jModelPath,
                   jint nCtx, jint nThreads, jint nGpuLayers) {
           
+              /* 必须放在拿锁之前：旧生成正持有 g_mutex，这里先让它自己退出 */
+              g_cancel.store(true);
               std::lock_guard<std::mutex> lock(g_mutex);
+              g_cancel.store(false);
           
               if (g_model != nullptr) {
                   LOGD("释放旧模型");
@@ -218,9 +270,18 @@ jobs:
           
               LOGD("load done: n_ctx=%u, train_ctx=%d",
                    llama_n_ctx(g_ctx), llama_model_n_ctx_train(g_model));
+              /* [V35] 加载耗时较长，期间若用户又点了清空/切换，统一在这里复位 */
+              g_cancel.store(false);
               return JNI_TRUE;
           }
           
+          /* LOCALCHAT_CANCEL_V35：Java 侧切模型/清空中立即调用，不排队、立刻打断生成 */
+          JNIEXPORT void JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeCancel(
+                  JNIEnv * /*env*/, jobject /*thiz*/) {
+              g_cancel.store(true);
+          }
+
           JNIEXPORT void JNICALL
           Java_com_localchat_app_llm_LlamaBridge_nativeSetParams(
                   JNIEnv * /*env*/, jobject /*thiz*/,
@@ -242,6 +303,14 @@ jobs:
           
               if (g_model == nullptr || g_ctx == nullptr) {
                   return env->NewStringUTF("[错误] 模型未加载");
+              }
+              /* LOCALCHAT_STALE_V35：切模型前排队的旧任务直接放弃。
+                 此处绝不能 g_cancel.store(false) —— 那会把 nativeCancel 刚置的标志吃掉，
+                 旧生成继续占住 g_mutex + exec 单线程几分钟，新模型加载/发送全排队 → 零字。
+                 标志统一由 nativeLoadModel 拿锁后复位。 */
+              if (g_cancel.load()) {
+                  LOGD("complete skipped: stale task (cancel pending)");
+                  return env->NewStringUTF("");
               }
           
               const llama_vocab *vocab = llama_model_get_vocab(g_model);
@@ -333,6 +402,15 @@ jobs:
               llama_sampler_chain_add(smpl, llama_sampler_init_top_k(g_top_k));
               llama_sampler_chain_add(smpl, llama_sampler_init_top_p(g_top_p, 1));
               llama_sampler_chain_add(smpl, llama_sampler_init_temp(g_temperature));
+              /* LOCALCHAT_V35_ANTILOOP: llama.cpp 默认 repeat_penalty=1.0 等于关闭惩罚，
+                 360m/1.7b 这类小模型会自我强化成整句复读，必须显式挂 penalty。
+                 签名 (int32_t n_vocab, int32_t last_n, float rep, float freq, float present) */
+              {
+                  const int32_t n_vocab = llama_vocab_n_tokens(llama_get_vocab(g_model));
+                  llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+                              n_vocab, g_penalty_last_n,
+                              g_penalty, g_penalty_freq, g_penalty_present));
+              }
               llama_sampler_chain_add(smpl, llama_sampler_init_dist(1234));
           
               std::string out;
@@ -344,6 +422,7 @@ jobs:
               LOGD("gen start, max=%d", maxGen);
           
               for (int i = 0; i < maxGen; i++) {
+                  if (g_cancel.load()) { LOGD("gen cancelled at step %d", i); break; }
                   llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
                   llama_sampler_accept(smpl, id);
           
@@ -356,6 +435,7 @@ jobs:
                       // [g] 只推完整 UTF-8 前缀；[h] 每 4 token 回推一次，减少主线程重排版
                       if (jCb && mid && (i % 4 == 0)) {
                           std::string view = sanitize_utf8(out);
+                  view = strip_template_tokens(view);   /* LOCALCHAT_V35_THINK_LEAK */
                           if (!view.empty()) {
                               jstring jp = env->NewStringUTF(view.c_str());
                               if (jp) {
@@ -545,6 +625,9 @@ jobs:
               /** 加载 GGUF 模型，成功返回 true。nGpuLayers 手机端传 0 即可。 */
               public static native boolean nativeLoadModel(String modelPath, int nCtx, int nThreads, int nGpuLayers);
           
+              /** LOCALCHAT_CANCEL_V35：打断当前生成，供切模型/清空时调用 */
+              public static native void nativeCancel();
+
               /** 设置采样参数 */
               public static native void nativeSetParams(float temperature, int topK, float topP, int maxTokens);
           
@@ -620,15 +703,25 @@ jobs:
               private ModelMeta meta;
               private final List<ChatMessage> history = new ArrayList<>();
               private volatile boolean busy = false;
+              private volatile int epoch = 0;                 // [V35] 过期任务快速跳过
+              private volatile boolean loading = false;
               private volatile String pendingSystem = null;   // [m] 模型未加载时先缓存人设
           
               public synchronized void load(ModelMeta m, LoadCallback cb) {
+                  /* LOCALCHAT_CANCEL_V35：先打断旧生成，释放 g_mutex 与 exec 单线程，
+                     否则新模型的 load 任务排在旧 decode 后面，界面会停在「生成中…」零字 */
+                  LlamaBridge.nativeCancel();
+                  busy = false;
+                  loading = true;
+                  final int myEpoch = ++epoch;
                   this.meta = m;
+                  history.clear();   // 换模型不继承旧模型的对话上下文（模板可能不同）
                   if (pendingSystem != null && !pendingSystem.isEmpty()) m.systemPrompt = pendingSystem;
                   // [m] 只有 Qwen3.x 认识 <think></think> 预填，小模型一律关掉
                   String tag = (m.name + "/" + m.ggufFile).toLowerCase();
                   PromptBuilder.setNoThink(tag.contains("qwen3"));
                   exec.execute(() -> {
+                      if (myEpoch != epoch) { loading = false; return; }
                       try {
                           // [h] 骁龙 870 四个 A77 大核，锁 4 线程；不再 /2 退化到 2
                           int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
@@ -637,9 +730,15 @@ jobs:
                               LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP, m.maxTokens);
                           }
                           String info = ok ? LlamaBridge.nativeVersion() : "加载失败";
-                          main.post(() -> cb.onLoaded(ok, info));
+                          if (myEpoch == epoch) {
+                              loading = false;
+                              main.post(() -> cb.onLoaded(ok, info));
+                          }
                       } catch (Throwable t) {
-                          main.post(() -> cb.onLoaded(false, t.getMessage()));
+                          if (myEpoch == epoch) {
+                              loading = false;
+                              main.post(() -> cb.onLoaded(false, t.getMessage()));
+                          }
                       }
                   });
               }
@@ -651,6 +750,15 @@ jobs:
           
               public boolean isBusy() {
                   return busy;
+              }
+
+              public boolean isLoading() {
+                  return loading;
+              }
+
+              /** [V35] 立刻打断当前生成（切模型/清空前调用） */
+              public void cancel() {
+                  LlamaBridge.nativeCancel();
               }
           
               public List<ChatMessage> getHistory() {
@@ -694,7 +802,13 @@ jobs:
                       }
                   };
           
+                  final int myEpoch = epoch;
                   exec.execute(() -> {
+                      if (myEpoch != epoch) {
+                          busy = false;
+                          main.post(() -> cb.onError("已切换模型，本条已取消"));
+                          return;
+                      }
                       try {
                           long t0 = System.currentTimeMillis();
                           String out = LlamaBridge.nativeComplete(prompt, stream);
@@ -727,7 +841,9 @@ jobs:
                   List<ChatMessage> snap = new ArrayList<>();
                   snap.add(new ChatMessage(ChatMessage.ROLE_USER, userText));
                   final String prompt = PromptBuilder.build(meta.chatTemplate, meta.systemPrompt, snap);
+                  final int myEpoch = epoch;
                   exec.execute(() -> {
+                      if (myEpoch != epoch) return;   /* LOCALCHAT_STALE_V35：切模型后旧 QQ 消息丢弃 */
                       try {
                           String out = LlamaBridge.nativeComplete(prompt, null);
                           if (out == null) out = "";
@@ -744,9 +860,14 @@ jobs:
                   if (s == null) return "";
                   String r = s;
                   for (String tag : new String[]{"<|im_end|>", "<|im_start|>", "</s>", "[INST]", "[/INST]",
-                          "<think>", "</think>", "<|eot_id|>"}) {
+                          "<think>", "</think>", "<thinking>", "</thinking>",
+                          "<|eot_id|>", "<|endoftext|>", "<|system|>", "<|user|>", "<|assistant|>"}) {
                       r = r.replace(tag, "");
                   }
+                  /* [V35] 跨行思考块整段剔除：思考内容被当正文渲染的元凶 */
+                  r = r.replaceAll("(?s)<think>.*?</think>", "");
+                  r = r.replaceAll("(?s)<thinking>.*?</thinking>", "");
+                  r = r.replaceAll("(?m)^[ \t]*(System|User|Assistant)[ \t]*[:：][ \t]*$", "");
                   return r.trim();
               }
           
@@ -820,6 +941,7 @@ jobs:
               private MsgAdapter adapter;
               private EditText input;
               private TextView tvModel, tvStatus;
+              private TextView tvTokenCap;   // LOCALCHAT_TOKEN_CAP_V35
               private ProgressBar progress;
 
               private ModelMeta currentModel;
@@ -844,6 +966,8 @@ jobs:
                   input = findViewById(R.id.input);
                   tvModel = findViewById(R.id.tvModel);
                   tvStatus = findViewById(R.id.tvStatus);
+                  tvTokenCap = findViewById(R.id.btnTokenCap);
+                  tvTokenCap.setOnClickListener(v -> showSpeedProfile());
                   progress = findViewById(R.id.progress);
 
                   adapter = new MsgAdapter();
@@ -868,6 +992,7 @@ jobs:
                   checkPerm();
                   handleIncomingIntent(getIntent());
                   refreshModelLabel();
+                  refreshTokenCap();   // LOCALCHAT_TOKEN_CAP_V35
                   restoreHistory();   // LOCALCHAT_HISTORY_V3：重开自动恢复对话
               }
 
@@ -943,6 +1068,7 @@ jobs:
                               Toast.makeText(MainActivity.this,
                                       "已导入：" + meta.name, Toast.LENGTH_SHORT).show();
                               currentModel = meta;
+                              saveSelectedModel(meta);
                               loadModel(meta);
                           });
                       }
@@ -962,6 +1088,19 @@ jobs:
                   })).start();
               }
 
+              /** LOCALCHAT_SWITCH_V35：记住上次选中的模型，重启后自动加载 */
+              private void saveSelectedModel(ModelMeta m) {
+                  getSharedPreferences("localchat", 0).edit()
+                          .putString("modelDir", m != null ? m.dirPath : "").apply();
+              }
+
+              private ModelMeta restoreSelectedModel(List<ModelMeta> list) {
+                  String dir = getSharedPreferences("localchat", 0).getString("modelDir", "");
+                  if (dir != null && !dir.isEmpty())
+                      for (ModelMeta m : list) if (dir.equals(m.dirPath)) return m;
+                  return list.isEmpty() ? null : list.get(0);
+              }
+
               private void showModelList() {
                   List<ModelMeta> list = ModelImporter.listModels(this);
                   if (list.isEmpty()) {
@@ -977,7 +1116,9 @@ jobs:
                           .setTitle("选择模型")
                           .setItems(names, (d, which) -> {
                               generation++;   // [m] 切模型时在途回调作废
+                              engine.cancel();   // LOCALCHAT_CANCEL_V35：立刻打断旧生成
                               currentModel = list.get(which);
+                              saveSelectedModel(currentModel);
                               loadModel(currentModel);
                           })
                           .setNeutralButton("删除当前模型", (d, w) -> {
@@ -1004,7 +1145,7 @@ jobs:
               }
 
               private void loadModel(ModelMeta m) {
-                  tvStatus.setText("加载中…");
+                  tvStatus.setText("模型加载中…（" + m.name + "）不是思考，加载完才能发消息");
                   tvModel.setText(m.name);
                   engine.load(m, (ok, info) -> runOnUiThread(() -> {
                       if (ok) {
@@ -1013,7 +1154,11 @@ jobs:
                           adapter.addSystem("模型已加载：" + m.name);
                       } else {
                           tvStatus.setText("加载失败");
-                          Toast.makeText(MainActivity.this, "加载失败：" + info, Toast.LENGTH_LONG).show();
+                          new AlertDialog.Builder(MainActivity.this)
+                                  .setTitle("模型加载失败")
+                                  .setMessage(m.name + "\n" + info
+                                          + "\n\n可在「调试」页用 logcat -d -s LocalChatJNI 看原因")
+                                  .setPositiveButton("确定", null).show();
                       }
                   }));
               }
@@ -1021,6 +1166,10 @@ jobs:
               private void send() {
                   String text = input.getText().toString().trim();
                   if (TextUtils.isEmpty(text)) return;
+                  if (engine.isLoading()) {
+                      Toast.makeText(this, "模型还在加载，不是卡在思考，稍等几秒", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
                   if (currentModel == null || !com.localchat.app.llm.LlamaBridge.isLoaded()) {
                       Toast.makeText(this, "请先导入并加载模型", Toast.LENGTH_SHORT).show();
                       return;
@@ -1137,7 +1286,7 @@ jobs:
 
                private void showMoreMenu() {
                    new AlertDialog.Builder(this).setTitle("更多")
-                           .setItems(new String[]{"性能档位", "人设预设", "模型下载", "当前模型信息"}, (d, w) -> {
+                           .setItems(new String[]{"Token 输出档位", "人设预设", "模型下载", "当前模型信息"}, (d, w) -> {
                                if (w == 0) showSpeedProfile();
                                else if (w == 1) showPersona();
                                else if (w == 2) showModelDownload();
@@ -1157,32 +1306,45 @@ jobs:
                            }).show();
                }
 
-               // ===== LOCALCHAT_SPEED_V34：生成长度档位（最立竿见影的提速）=====
-               private static final String[] SPEED_NAMES = {"极速 128", "均衡 256", "完整 512"};
-               private static final int[] SPEED_CAPS = {128, 256, 512};
+               // ===== LOCALCHAT_SPEED_V34 / LOCALCHAT_TOKEN_CAP_V35：对话框内 Token 输出档位按钮（6 档）=====
+               private static final int[] TOKEN_CAPS = {32, 64, 128, 256, 512, 1024};
+               private static final String[] TOKEN_NAMES = {"32", "64", "128", "256", "512", "1024"};
 
-               private int speedProfile() {
-                   int p = getSharedPreferences("localchat", 0).getInt("speed", 0);
-                   return Math.max(0, Math.min(2, p));
+               /** 直接存档位数值（默认 128 = 原极速档），不再存数组下标 */
+               private int tokenCap() {
+                   int v = getSharedPreferences("localchat", 0).getInt("tokenCap", 128);
+                   for (int c : TOKEN_CAPS) if (c == v) return v;
+                   return 128;
+               }
+
+               private int tokenCapIndex() {
+                   int v = tokenCap();
+                   for (int i = 0; i < TOKEN_CAPS.length; i++)
+                       if (TOKEN_CAPS[i] == v) return i;
+                   return 2;
+               }
+
+               private void refreshTokenCap() {
+                   if (tvTokenCap != null) tvTokenCap.setText(String.valueOf(tokenCap()));
                }
 
                private void applySpeedProfile() {
                    ModelMeta m = currentModel;
                    if (m == null) return;
-                   LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP,
-                           SPEED_CAPS[speedProfile()]);
+                   LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP, tokenCap());
                }
 
                private void showSpeedProfile() {
-                   new AlertDialog.Builder(this).setTitle("性能档位（最大生成长度）")
-                           .setSingleChoiceItems(SPEED_NAMES, speedProfile(), (d, w) -> {
+                   new AlertDialog.Builder(this).setTitle("Token 输出档位")
+                           .setSingleChoiceItems(TOKEN_NAMES, tokenCapIndex(), (d, w) -> {
                                getSharedPreferences("localchat", 0).edit()
-                                       .putInt("speed", w).apply();
+                                       .putInt("tokenCap", TOKEN_CAPS[w]).apply();
                                applySpeedProfile();
+                               refreshTokenCap();
                                d.dismiss();
-                               Toast.makeText(this, "已切换：" + SPEED_NAMES[w],
+                               Toast.makeText(this, "已切换：" + TOKEN_CAPS[w] + " token",
                                        Toast.LENGTH_SHORT).show();
-                               tvStatus.setText("档位：" + SPEED_NAMES[w]);
+                               tvStatus.setText("档位：" + TOKEN_CAPS[w] + " token");
                            }).setNegativeButton("取消", null).show();
                }
 
@@ -1192,7 +1354,7 @@ jobs:
                            "名称：" + m.name + "\n文件：" + new File(m.ggufPath()).getName()
                                    + "\n上下文：" + m.contextSize + "\n最大生成：" + m.maxTokens
                                    + "\n模板：" + m.chatTemplate
-                                   + "\n档位：" + SPEED_NAMES[speedProfile()]
+                                   + "\n档位：" + tokenCap() + " token"
                                    + "\n关思考预填：" + ((m.name + "/" + m.ggufFile).toLowerCase().contains("qwen3") ? "开" : "关");
                    new AlertDialog.Builder(this).setTitle("当前模型")
                            .setMessage(msg).setPositiveButton("好", null).show();
@@ -1242,6 +1404,7 @@ jobs:
                           .setMessage("删除本机保存的全部聊天记录？模型文件不会被删除。")
                           .setPositiveButton("清空", (d, w) -> {
                               generation++;   // [m] 清空后在途回调作废
+                              engine.cancel();   // LOCALCHAT_CANCEL_V35
                               adapter.clear();
                               engine.clearHistory();
                               File f = historyFile();
@@ -1262,12 +1425,15 @@ jobs:
               private void refreshModelLabel() {
                   List<ModelMeta> list = ModelImporter.listModels(this);
                   if (list.isEmpty()) {
+                      currentModel = null;
                       tvModel.setText("未加载模型");
-                      tvStatus.setText("点 + 导入模型 zip");
+                      tvStatus.setText("点 + 导入模型");
                   } else {
-                      currentModel = list.get(0);
+                      /* LOCALCHAT_SWITCH_V35：恢复上次选中，不再写死 list.get(0) */
+                      currentModel = restoreSelectedModel(list);
                       tvModel.setText(currentModel.name);
                       tvStatus.setText("点击切换 / 长按更多");
+                      loadModel(currentModel);   // 重启后自动把模型真正装进 native
                   }
               }
 
@@ -1526,6 +1692,19 @@ jobs:
                       android:textColor="#E8ECF7"
                       android:textColorHint="#6B748F"
                       android:textSize="15sp" />
+
+                  <!-- LOCALCHAT_TOKEN_CAP_V35：点一下弹出 6 个 token 输出档位 -->
+                  <TextView
+                      android:id="@+id/btnTokenCap"
+                      android:layout_width="46dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="6dp"
+                      android:background="@drawable/bg_input"
+                      android:gravity="center"
+                      android:text="128"
+                      android:textColor="#8B93A8"
+                      android:textSize="12sp"
+                      android:contentDescription="Token 输出档位" />
 
                   <ImageView
                       android:id="@+id/btnSend"
@@ -2981,16 +3160,18 @@ jobs:
           grep -n "mparams.use_mmap     = true" "$JNI" && echo "OK: mmap 已恢复" || { echo "::error::mmap 未修复"; exit 1; }
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
-          echo "--- 版本号 3.4 ---"
-          grep -n 'versionCode 34' app/build.gradle
-          grep -n 'versionName "3.4"' app/build.gradle
+          echo "--- 版本号 3.5 ---"
+          grep -n 'versionCode 35' app/build.gradle
+          grep -n 'versionName "3.5"' app/build.gradle
           grep -n 'jniDebuggable false' app/build.gradle
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::关思考缺失"; exit 1; }
           grep -n "LOCALCHAT_NOTHINK_V34" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 预填按模型生效" || { echo "::error::小模型会被污染"; exit 1; }
-          grep -n "sanitize_utf8" "$JNI" && echo "OK: NewStringUTF 已净化（小模型闪退修复）" || { echo "::error::UTF-8 净化缺失"; exit 1; }
+          grep -n "LOCALCHAT_V35_ANTILOOP" "$JNI" >/dev/null && echo "OK: V35 复读抑制已挂" || { echo "::error::V35 penalty 缺失"; exit 1; }
+                          grep -n "strip_template_tokens" "$JNI" >/dev/null && echo "OK: V35 流式去模板残留" || { echo "::error::V35 strip 缺失"; exit 1; }
+                          grep -n "sanitize_utf8" "$JNI" && echo "OK: NewStringUTF 已净化（小模型闪退修复）" || { echo "::error::UTF-8 净化缺失"; exit 1; }
           echo "--- h. 出字提速 ---"
           grep -n "gb.n_tokens = 0" "$JNI" && echo "OK: 生成 batch 复用" || { echo "::error::batch 未复用"; exit 1; }
           grep -n "cparams.type_k = GGML_TYPE_Q4_0" "$JNI" && echo "OK: KV cache q4_0" || { echo "::error::KV 未量化"; exit 1; }
@@ -3027,7 +3208,27 @@ jobs:
           grep -n "gen speed:" "$JNI" && echo "OK: tok/s 回显" || { echo "::error::速度日志缺失"; exit 1; }
           grep -n "头尾截断" "$JNI" && echo "OK: 模板头不再被切" || { echo "::error::截断策略缺失"; exit 1; }
           grep -n "GGML_CPU_ARM_ARCH" app/src/main/jni/CMakeLists.txt && echo "OK: dotprod 内核" || { echo "::error::ARM 优化缺失"; exit 1; }
-          grep -n "LOCALCHAT_SPEED_V34" "$MA" && echo "OK: 性能档位" || { echo "::error::档位缺失"; exit 1; }
+          grep -n "LOCALCHAT_SPEED_V34" "$MA" && echo "OK: 性能档位（已升级为 6 档按钮）" || { echo "::error::档位缺失"; exit 1; }
+          echo "--- app 名 / 切模型不卡死（V35 热修） ---"
+          grep -n '<string name="app_name">Local AI</string>' app/src/main/res/values/strings.xml >/dev/null && echo "OK: app 名已改 Local AI" || { echo "::error::app 名未改"; exit 1; }
+          grep -n "static std::atomic<bool> g_cancel" "$JNI" >/dev/null && echo "OK: 生成可中断标志" || { echo "::error::取消标志缺失"; exit 1; }
+          grep -n "Java_com_localchat_app_llm_LlamaBridge_nativeCancel" "$JNI" >/dev/null && echo "OK: nativeCancel 已实现" || { echo "::error::nativeCancel 缺失"; exit 1; }
+          grep -n "LlamaBridge.nativeCancel()" "$CE" >/dev/null && echo "OK: 加载前先打断旧生成" || { echo "::error::load 未打断旧生成"; exit 1; }
+          grep -n "engine.cancel()" "$MA" >/dev/null && echo "OK: 切模型立即打断" || { echo "::error::切模型未打断"; exit 1; }
+          grep -n "restoreSelectedModel" "$MA" >/dev/null && echo "OK: 重启恢复选中模型" || { echo "::error::选中模型未持久化"; exit 1; }
+          grep -n "模型加载中" "$MA" >/dev/null && echo "OK: 加载状态可见" || { echo "::error::加载状态不可见"; exit 1; }
+          echo "--- 切模型零字竞态收尾（V35 终版） ---"
+          grep -n "LOCALCHAT_STALE_V35" "$JNI" >/dev/null && echo "OK: 过期推理任务快速放弃" || { echo "::error::过期任务保护缺失"; exit 1; }
+          grep -n "已切换模型，本条已取消" "$CE" >/dev/null && echo "OK: 过期发送有回执，气泡不会卡省略号" || { echo "::error::过期发送静默吞"; exit 1; }
+          grep -n "切模型后旧 QQ 消息丢弃" "$CE" >/dev/null && echo "OK: QQ 旧消息不占线程" || { echo "::error::QQ 旧消息未拦截"; exit 1; }
+          grep -n '不是思考' "$MA" >/dev/null && echo "OK: 加载状态可区分思考" || { echo "::error::状态提示缺失"; exit 1; }
+          grep -n '<string name="app_name">Local AI</string>' app/src/main/res/values/strings.xml >/dev/null && echo "OK: app 名 Local AI" || { echo "::error::app 名未改"; exit 1; }
+          echo "--- 对话框 Token 输出档位按钮（6 档） ---"
+          grep -n "@+id/btnTokenCap" app/src/main/res/layout/activity_main.xml >/dev/null && echo "OK: 档位按钮已进输入栏" || { echo "::error::按钮未加"; exit 1; }
+          grep -n "btnTokenCap" "$MA" >/dev/null && echo "OK: 按钮已绑定点击" || { echo "::error::按钮未绑定"; exit 1; }
+          grep -n "TOKEN_CAPS = {32, 64, 128, 256, 512, 1024}" "$MA" >/dev/null && echo "OK: 6 档齐全" || { echo "::error::档位数值不对"; exit 1; }
+          grep -n "refreshTokenCap" "$MA" >/dev/null && echo "OK: 按钮显示当前档位" || { echo "::error::档位回显缺失"; exit 1; }
+          grep -n "Token 输出档位" "$MA" >/dev/null && echo "OK: 弹窗标题" || { echo "::error::弹窗缺失"; exit 1; }
           grep -n "applySpeedProfile" "$MA" && echo "OK: 档位随加载生效" || { echo "::error::档位未接线"; exit 1; }
           grep -n "onStats" "$CE" && echo "OK: 速度回显接口" || { echo "::error::回显缺失"; exit 1; }
           grep -n "EXTRA_MIME_TYPES" "$MA" && echo "OK: 可直接导入 gguf" || { echo "::error::gguf 导入缺失"; exit 1; }
@@ -3087,12 +3288,12 @@ jobs:
       - name: Rename APK to v3.4
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.4.apk
-          ls -la LocalChat-v3.4.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.5.apk
+          ls -la LocalChat-v3.5.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v3.4
-          path: LocalChat-v3.4.apk
+          name: LocalChat-v3.5
+          path: LocalChat-v3.5.apk
           if-no-files-found: error
