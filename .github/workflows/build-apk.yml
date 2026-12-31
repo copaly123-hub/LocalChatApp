@@ -32,16 +32,16 @@ jobs:
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
-      - name: 'Apply v3.0 sources (a~i fixes, full-file overwrite)'
+      - name: 'Apply v3.1 sources (a~j fixes, full-file overwrite)'
         run: |
           set -e
 
-          # ---- 1. 版本号 3.0 + 只编 arm64-v8a ----
+          # ---- 1. 版本号 3.1 + 只编 arm64-v8a ----
           python3 - <<'PY'
           p = "app/build.gradle"
           s = open(p).read()
-          s = s.replace("versionCode 1", "versionCode 30")
-          s = s.replace('versionName "1.0"', 'versionName "3.0"')
+          s = s.replace("versionCode 1", "versionCode 31")
+          s = s.replace('versionName "1.0"', 'versionName "3.1"')
           s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
           open(p, "w").write(s)
           PY
@@ -716,6 +716,9 @@ jobs:
                   findViewById(R.id.btnSwitch).setOnClickListener(v -> showModelList());
                   tvModel.setOnClickListener(v -> showModelList());
                   findViewById(R.id.btnClear).setOnClickListener(v -> clearChat());
+                  // LOCALCHAT_DEBUG_V31：调试终端入口
+                  findViewById(R.id.btnDebug).setOnClickListener(v ->
+                          startActivity(new Intent(this, DebugActivity.class)));
 
                   checkPerm();
                   handleIncomingIntent(getIntent());
@@ -1156,6 +1159,18 @@ jobs:
                       android:textSize="13sp"
                       android:textColor="#8FA0C8" />
 
+                  <!-- LOCALCHAT_DEBUG_V31 -->
+                  <TextView
+                      android:id="@+id/btnDebug"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="调试"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
                   <ImageView
                       android:id="@+id/btnSwitch"
                       android:layout_width="40dp"
@@ -1293,6 +1308,319 @@ jobs:
               <corners android:radius="23dp" />
           </shape>
           RES_EOF_7
+
+          # ---- 10. LOCALCHAT_DEBUG_V31：调试终端页 ----
+          cat > app/src/main/java/com/localchat/app/ui/DebugActivity.java <<'SRC_EOF_9'
+          package com.localchat.app.ui;
+
+          import android.app.AlertDialog;
+          import android.os.Bundle;
+          import android.text.TextUtils;
+          import android.view.View;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+
+          import com.localchat.app.R;
+
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.util.concurrent.Callable;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.Future;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.TimeoutException;
+
+          /**
+           * LOCALCHAT_DEBUG_V31：调试终端页。
+           * 只读命令白名单 + 执行前确认 + 输出回显；可选 su 提权（root 设备）。
+           * 危险命令一律拒绝，不做自动执行。
+           */
+          public class DebugActivity extends AppCompatActivity {
+
+              // LOCALCHAT_WHITELIST_V31：只允许只读排查命令
+              private static final String[] ALLOW = {
+                  "logcat -d", "dumpsys ", "ps ", "ps -A", "top -b", "top -H", "df ", "free",
+                  "getprop", "uname", "id", "uptime", "date", "ls ", "cat /proc/", "pm path",
+                  "pm list", "wm size", "settings get"
+              };
+              private static final String[] DENY = {
+                  "rm ", "reboot", "setprop", "dd ", "mkfs", "kill ", "am ", "pm uninstall",
+                  "mv ", "cp ", "chmod", "chown", "su ", "sh ", "echo ", ">",
+                  ";", "&&", "||", "`", "$(", "\\n"
+              };
+
+              private TextView out;
+              private EditText cmd;
+              private CheckBox suMode;
+              private ScrollView scroll;
+              private final ExecutorService exec = Executors.newCachedThreadPool();
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setContentView(R.layout.activity_debug);
+                  out = findViewById(R.id.tvOut);
+                  cmd = findViewById(R.id.etCmd);
+                  suMode = findViewById(R.id.cbSu);
+                  scroll = findViewById(R.id.scroll);
+                  out.setText("LocalChat 调试终端 v3.1\n"
+                          + "只读命令白名单 · 执行前确认 · 输出最多 32KB\n"
+                          + "勾选 su 模式会在 root 设备上以 su -c 运行（请自行确认风险）\n"
+                          + "————————————————\n");
+                  findViewById(R.id.btnRun).setOnClickListener(v -> onRun());
+                  findViewById(R.id.btnAi).setOnClickListener(v -> onAi());
+                  findViewById(R.id.btnCls).setOnClickListener(v -> out.setText(""));
+                  append("[提示] 可直接输入命令，或点「AI 翻译」把自然语言转成排查命令");
+              }
+
+              private void onRun() {
+                  final String c = cmd.getText().toString().trim();
+                  if (TextUtils.isEmpty(c)) return;
+                  if (!allowed(c)) {
+                      append("[拒绝] 命令不在只读白名单内，或包含危险片段：\n" + c);
+                      Toast.makeText(this, "只读白名单外的命令被拒绝", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  // 生成结果必须经用户二次确认，绝不自动执行
+                  new AlertDialog.Builder(this)
+                          .setTitle("确认执行")
+                          .setMessage((suMode.isChecked() ? "[su 模式] " : "") + c)
+                          .setPositiveButton("执行", (d, w) -> execute(c))
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private void onAi() {
+                  String nl = cmd.getText().toString().trim();
+                  if (TextUtils.isEmpty(nl)) {
+                      Toast.makeText(this, "先输入想查什么，例如「看日志」", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  String t = translate(nl);
+                  if (t == null) {
+                      append("[AI 翻译] 没识别出意图，请直接输入只读命令");
+                      return;
+                  }
+                  cmd.setText(t);
+                  append("[AI 翻译] 已生成命令，请点「执行」并确认：\n" + t);
+              }
+
+              /** 轻量规则翻译：AI 只负责生成命令，不负责执行 */
+              private String translate(String nl) {
+                  String l = nl.toLowerCase();
+                  if (nl.contains("日志") || l.contains("logcat")) return "logcat -d -s LocalChatJNI | tail -40";
+                  if (nl.contains("版本")) return "dumpsys package com.localchat.app | grep -i version";
+                  if (nl.contains("线程") || l.contains("cpu") || nl.contains("占用")) return "top -H -b -n1 | grep -i localchat";
+                  if (nl.contains("内存") || nl.contains("空间")) return "df -h /data";
+                  if (nl.contains("进程") || l.contains("pid")) return "ps -A | grep -i localchat";
+                  if (nl.contains("模型") || nl.contains("文件")) return "ls -la /data/data/com.localchat.app/files/models/";
+                  if (nl.contains("系统") || nl.contains("机型") || nl.contains("信息")) return "getprop ro.product.model";
+                  return null;
+              }
+
+              private boolean allowed(String c) {
+                  for (String d : DENY) {
+                      if (c.contains(d)) return false;
+                  }
+                  String[] parts = c.split("\\|");
+                  if (!startsAllow(parts[0].trim())) return false;
+                  for (int i = 1; i < parts.length; i++) {
+                      String p = parts[i].trim();
+                      if (!(p.startsWith("grep") || p.startsWith("tail") || p.startsWith("head"))) return false;
+                  }
+                  return true;
+              }
+
+              private boolean startsAllow(String c) {
+                  for (String a : ALLOW) {
+                      if (c.equals(a.trim()) || c.startsWith(a.trim())) return true;
+                  }
+                  return false;
+              }
+
+              private void execute(final String c) {
+                  append("\n$ " + (suMode.isChecked() ? "su -c " : "") + c);
+                  final String full = suMode.isChecked()
+                          ? "su -c '" + c.replace("'", "'\\''") + "'"
+                          : c;
+                  final Process[] holder = new Process[1];
+                  Future<String> f = exec.submit(new Callable<String>() {
+                      @Override
+                      public String call() throws Exception {
+                          StringBuilder sb = new StringBuilder();
+                          Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", full});
+                          holder[0] = p;
+                          sb.append(read(p.getInputStream()));
+                          sb.append(read(p.getErrorStream()));
+                          p.waitFor();
+                          String r = sb.toString();
+                          if (r.length() > 32000) r = "…(截断)\n" + r.substring(r.length() - 32000);
+                          return r.isEmpty() ? "[无输出]" : r;
+                      }
+                  });
+                  exec.submit(new Runnable() {
+                      @Override
+                      public void run() {
+                          String r;
+                          try {
+                              r = f.get(20, TimeUnit.SECONDS);
+                          } catch (TimeoutException e) {
+                              f.cancel(true);
+                              if (holder[0] != null) holder[0].destroy();
+                              r = "[超时] 命令已终止（20 秒）";
+                          } catch (Exception e) {
+                              r = "[执行异常] " + e.getMessage();
+                          }
+                          final String res = r;
+                          runOnUiThread(() -> {
+                              append(res);
+                              scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+                          });
+                      }
+                  });
+              }
+
+              private static String read(InputStream in) {
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+                      String l;
+                      while ((l = br.readLine()) != null) sb.append(l).append("\n");
+                      br.close();
+                  } catch (Exception ignored) { }
+                  return sb.toString();
+              }
+
+              private void append(String t) {
+                  out.append(t + "\n");
+                  scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+              }
+          }
+          SRC_EOF_9
+          cat > app/src/main/res/layout/activity_debug.xml <<'RES_EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_DEBUG_V31：调试终端布局 -->
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:background="#0F1420"
+              android:padding="12dp">
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="调试终端 · 只读排查"
+                  android:textSize="16sp"
+                  android:textStyle="bold"
+                  android:textColor="#F2F5FF"
+                  android:paddingBottom="4dp" />
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="白名单：logcat / dumpsys / top / ps / df / getprop / ls / cat proc 等，危险命令拒绝"
+                  android:textSize="11sp"
+                  android:textColor="#8B93A8"
+                  android:paddingBottom="6dp" />
+
+              <ScrollView
+                  android:id="@+id/scroll"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:background="#161C2B"
+                  android:padding="10dp">
+
+                  <TextView
+                      android:id="@+id/tvOut"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:fontFamily="monospace"
+                      android:textSize="12sp"
+                      android:lineSpacingExtra="2dp"
+                      android:textColor="#C7D0E8"
+                      android:textIsSelectable="true" />
+              </ScrollView>
+
+              <CheckBox
+                  android:id="@+id/cbSu"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="su 模式（root 设备以 shell 高权限运行）"
+                  android:textSize="12sp"
+                  android:textColor="#8FA0C8"
+                  android:paddingTop="6dp" />
+
+              <EditText
+                  android:id="@+id/etCmd"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:minHeight="44dp"
+                  android:background="@drawable/bg_input"
+                  android:padding="12dp"
+                  android:hint="输入只读命令，或「看日志」「看版本」让 AI 翻译"
+                  android:textColor="#E8ECF7"
+                  android:textColorHint="#6B748F"
+                  android:textSize="13sp"
+                  android:inputType="text" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:paddingTop="8dp">
+
+                  <TextView
+                      android:id="@+id/btnRun"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="执行"
+                      android:textSize="14sp"
+                      android:textColor="#F2F5FF" />
+
+                  <TextView
+                      android:id="@+id/btnAi"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="AI 翻译"
+                      android:textSize="14sp"
+                      android:textColor="#8FA0C8" />
+
+                  <TextView
+                      android:id="@+id/btnCls"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="清屏"
+                      android:textSize="14sp"
+                      android:textColor="#8FA0C8" />
+              </LinearLayout>
+          </LinearLayout>
+          RES_EOF_8
 
 
           # ---- 8. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
@@ -1488,6 +1816,21 @@ jobs:
           }
           SRC_EOF_8
 
+          # ---- 11. 注册 DebugActivity（幂等） ----
+          python3 - <<'PY'
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          if "LOCALCHAT_DEBUG_V31" not in s:
+              act = ('        <!-- LOCALCHAT_DEBUG_V31 -->\n'
+                     '        <activity android:name=".ui.DebugActivity" android:exported="false" />\n')
+              assert "</application>" in s, "Manifest 结构异常"
+              s = s.replace("</application>", act + "    </application>", 1)
+              open(p, "w").write(s)
+              print("DebugActivity registered")
+          else:
+              print("DebugActivity already registered")
+          PY
+
           # ---- 8. CMake：关掉 llama.cpp 的 tools/common/tests ----
           python3 - <<'PY'
           p = "app/src/main/jni/CMakeLists.txt"
@@ -1514,11 +1857,11 @@ jobs:
               print("CMake already patched")
           PY
 
-          echo "=== v3.0 源码注入完成 ==="
+          echo "=== v3.1 源码注入完成 ==="
           grep -n "versionCode\|versionName" app/build.gradle
           grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
 
-      - name: Verify v3.0 patch
+      - name: Verify v3.1 patch
         run: |
           set -e
           JNI=app/src/main/jni/llama_jni.cpp
@@ -1536,8 +1879,8 @@ jobs:
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
           echo "--- 版本号 2.7.1 ---"
-          grep -n 'versionCode 30' app/build.gradle
-          grep -n 'versionName "3.0"' app/build.gradle
+          grep -n 'versionCode 31' app/build.gradle
+          grep -n 'versionName "3.1"' app/build.gradle
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::仍会进 thinking 模式"; exit 1; }
@@ -1558,6 +1901,15 @@ jobs:
             && echo "OK: 清空按钮存在" || { echo "::error::清空按钮缺失"; exit 1; }
           grep -n "@+id/btnClear" app/src/main/res/layout/activity_main.xml \
             && echo "OK: 清空按钮 id 正确" || { echo "::error::清空按钮 id 错误"; exit 1; }
+          echo "--- j. v3.1 调试终端 ---"
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java \
+            && echo "OK: 调试终端源码" || { echo "::error::终端源码缺失"; exit 1; }
+          grep -n "LOCALCHAT_WHITELIST_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java \
+            && echo "OK: 只读白名单" || { echo "::error::白名单缺失"; exit 1; }
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/AndroidManifest.xml \
+            && echo "OK: Activity 已注册" || { echo "::error::未注册 Activity"; exit 1; }
+          grep -n "@+id/btnDebug" app/src/main/res/layout/activity_main.xml \
+            && echo "OK: 顶栏调试入口" || { echo "::error::入口缺失"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java
           grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
@@ -1606,15 +1958,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v3.0
+      - name: Rename APK to v3.1
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.0.apk
-          ls -la LocalChat-v3.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.1.apk
+          ls -la LocalChat-v3.1.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v3.0
-          path: LocalChat-v3.0.apk
+          name: LocalChat-v3.1
+          path: LocalChat-v3.1.apk
           if-no-files-found: error
