@@ -404,13 +404,11 @@ jobs:
               llama_sampler_chain_add(smpl, llama_sampler_init_temp(g_temperature));
               /* LOCALCHAT_V35_ANTILOOP: llama.cpp 默认 repeat_penalty=1.0 等于关闭惩罚，
                  360m/1.7b 这类小模型会自我强化成整句复读，必须显式挂 penalty。
-                 签名 (int32_t n_vocab, int32_t last_n, float rep, float freq, float present) */
-              {
-                  const int32_t n_vocab = llama_vocab_n_tokens(llama_get_vocab(g_model));
-                  llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
-                              n_vocab, g_penalty_last_n,
-                              g_penalty, g_penalty_freq, g_penalty_present));
-              }
+                 LOCALCHAT_B9180_SIG: b9180 是 4 参签名
+                 (int32_t penalty_last_n, float repeat, float freq, float present)，
+                 没有 n_vocab；旧版 5 参 + 旧取词表接口在本分支已移除，会编译失败 */
+              llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+                          g_penalty_last_n, g_penalty, g_penalty_freq, g_penalty_present));
               llama_sampler_chain_add(smpl, llama_sampler_init_dist(1234));
           
               std::string out;
@@ -3223,6 +3221,10 @@ jobs:
           grep -n "切模型后旧 QQ 消息丢弃" "$CE" >/dev/null && echo "OK: QQ 旧消息不占线程" || { echo "::error::QQ 旧消息未拦截"; exit 1; }
           grep -n '不是思考' "$MA" >/dev/null && echo "OK: 加载状态可区分思考" || { echo "::error::状态提示缺失"; exit 1; }
           grep -n '<string name="app_name">Local AI</string>' app/src/main/res/values/strings.xml >/dev/null && echo "OK: app 名 Local AI" || { echo "::error::app 名未改"; exit 1; }
+          echo "--- b9180 采样器签名（防 #35 编译失败回归）---"
+          grep -n "LOCALCHAT_B9180_SIG" "$JNI" >/dev/null && echo "OK: penalties 用 b9180 四参签名" || { echo "::error::penalties 签名不对"; exit 1; }
+          ! grep -q "llama_get_vocab(" "$JNI" && echo "OK: 无 b9180 不存在的 API" || { echo "::error::调用了不存在的 llama_get_vocab"; exit 1; }
+          grep -n "g_penalty_last_n, g_penalty, g_penalty_freq, g_penalty_present" "$JNI" >/dev/null && echo "OK: penalty 参数顺序正确" || { echo "::error::penalty 参数错误"; exit 1; }
           echo "--- 对话框 Token 输出档位按钮（6 档） ---"
           grep -n "@+id/btnTokenCap" app/src/main/res/layout/activity_main.xml >/dev/null && echo "OK: 档位按钮已进输入栏" || { echo "::error::按钮未加"; exit 1; }
           grep -n "btnTokenCap" "$MA" >/dev/null && echo "OK: 按钮已绑定点击" || { echo "::error::按钮未绑定"; exit 1; }
