@@ -32,14 +32,19 @@ jobs:
           rm -rf app/src/main/jni/llama.cpp
           git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
 
-      - name: 'Apply v2.7.1 sources (a~g fixes, full-file overwrite)'
+      - name: 'Apply v3.0 sources (a~i fixes, full-file overwrite)'
         run: |
           set -e
 
-          # ---- 1. 版本号 2.7 + 只编 arm64-v8a ----
-          sed -i 's/versionCode 1/versionCode 28/' app/build.gradle
-          sed -i 's/versionName "1.0"/versionName "2.7.1"/' app/build.gradle
-          sed -i 's/abiFilters "arm64-v8a", "armeabi-v7a"/abiFilters "arm64-v8a"/' app/build.gradle
+          # ---- 1. 版本号 3.0 + 只编 arm64-v8a ----
+          python3 - <<'PY'
+          p = "app/build.gradle"
+          s = open(p).read()
+          s = s.replace("versionCode 1", "versionCode 30")
+          s = s.replace('versionName "1.0"', 'versionName "3.0"')
+          s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
+          open(p, "w").write(s)
+          PY
           grep -nE "versionCode|versionName|abiFilters" app/build.gradle
 
           # ---- 2. llama_compat.h（b9180 已移除 llama_batch_add）----
@@ -477,46 +482,46 @@ jobs:
           # ---- 6. 整份覆盖 app/src/main/java/com/localchat/app/llm/ChatEngine.java（v2.7 修复版）----
           cat > app/src/main/java/com/localchat/app/llm/ChatEngine.java <<'SRC_EOF_6'
           package com.localchat.app.llm;
-          
+
           import android.os.Handler;
           import android.os.Looper;
-          
+
           import com.localchat.app.model.ChatMessage;
           import com.localchat.app.model.ModelMeta;
           import com.localchat.app.util.PromptBuilder;
-          
+
           import java.util.ArrayList;
           import java.util.List;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
-          
+
           /**
            * 聊天引擎：管理模型加载与推理，回调切回主线程。
            * 注意：当前 JNI 的 complete 为同步阻塞，这里用单线程执行器保证串行。
            * v2.7: 把 ReplyCallback 传进 JNI，开启逐字流式输出。
            */
           public class ChatEngine {
-          
+
               public interface LoadCallback {
                   void onLoaded(boolean ok, String info);
               }
-          
+
               public interface ReplyCallback {
                   /** 流式片段：JNI 传入"到目前为止的完整回答"，已切到调用方自行 post 主线程 */
                   void onToken(String piece);
-          
+
                   void onDone(String full);
-          
+
                   void onError(String msg);
               }
-          
+
               private final ExecutorService exec = Executors.newSingleThreadExecutor();
               private final Handler main = new Handler(Looper.getMainLooper());
-          
+
               private ModelMeta meta;
               private final List<ChatMessage> history = new ArrayList<>();
               private volatile boolean busy = false;
-          
+
               public synchronized void load(ModelMeta m, LoadCallback cb) {
                   this.meta = m;
                   exec.execute(() -> {
@@ -534,24 +539,24 @@ jobs:
                       }
                   });
               }
-          
+
               public synchronized void unload() {
                   LlamaBridge.unload();
                   history.clear();
               }
-          
+
               public boolean isBusy() {
                   return busy;
               }
-          
+
               public List<ChatMessage> getHistory() {
                   return history;
               }
-          
+
               public void setSystemPrompt(String s) {
                   if (meta != null) meta.systemPrompt = s;
               }
-          
+
               /** 发送一条用户消息并获取回复 */
               public void send(String userText, ReplyCallback cb) {
                   if (meta == null) {
@@ -564,11 +569,14 @@ jobs:
                   }
                   busy = true;
                   history.add(new ChatMessage(ChatMessage.ROLE_USER, userText));
-          
+
                   // 构造带历史的完整 prompt
-                  List<ChatMessage> snap = new ArrayList<>(history);
+                  // [i] 只带最近 8 轮，避免历史越聊越长、prefill 变慢
+                  List<ChatMessage> snap = new ArrayList<>();
+                  int from = Math.max(0, history.size() - 16);
+                  for (int i = from; i < history.size(); i++) snap.add(history.get(i));
                   String prompt = PromptBuilder.build(meta.chatTemplate, meta.systemPrompt, snap);
-          
+
                   // 主线程安全的流式转发：JNI 在工作线程回调这个包装对象
                   ReplyCallback stream = new ReplyCallback() {
                       @Override
@@ -582,7 +590,7 @@ jobs:
                           main.post(() -> cb.onError(msg));
                       }
                   };
-          
+
                   exec.execute(() -> {
                       try {
                           String out = LlamaBridge.nativeComplete(prompt, stream);
@@ -602,7 +610,7 @@ jobs:
                       }
                   });
               }
-          
+
               /** 去掉常见的模板尾巴 */
               private static String clean(String s) {
                   if (s == null) return "";
@@ -612,11 +620,17 @@ jobs:
                   }
                   return r.trim();
               }
-          
+
+              /** LOCALCHAT_HISTORY_V3：重开 App 后把落盘历史灌回引擎 */
+              public synchronized void restoreHistory(List<ChatMessage> msgs) {
+                  history.clear();
+                  if (msgs != null) history.addAll(msgs);
+              }
+
               public void clearHistory() {
                   history.clear();
               }
-          
+
               public ModelMeta getMeta() {
                   return meta;
               }
@@ -626,7 +640,7 @@ jobs:
           # ---- 7. 整份覆盖 app/src/main/java/com/localchat/app/ui/MainActivity.java（v2.7 修复版）----
           cat > app/src/main/java/com/localchat/app/ui/MainActivity.java <<'SRC_EOF_7'
           package com.localchat.app.ui;
-          
+
           import android.Manifest;
           import android.app.AlertDialog;
           import android.content.Intent;
@@ -642,70 +656,79 @@ jobs:
           import android.widget.ProgressBar;
           import android.widget.TextView;
           import android.widget.Toast;
-          
+
           import androidx.appcompat.app.AppCompatActivity;
           import androidx.core.app.ActivityCompat;
           import androidx.recyclerview.widget.LinearLayoutManager;
           import androidx.recyclerview.widget.RecyclerView;
-          
+
           import com.localchat.app.R;
           import com.localchat.app.llm.ChatEngine;
           import com.localchat.app.model.ChatMessage;
           import com.localchat.app.model.ModelMeta;
           import com.localchat.app.util.ModelImporter;
-          
+
+          import com.google.gson.Gson;
+          import com.google.gson.reflect.TypeToken;
+
+          import java.io.File;
+          import java.io.FileReader;
+          import java.io.FileWriter;
+          import java.lang.reflect.Type;
           import java.util.ArrayList;
           import java.util.List;
-          
+
           public class MainActivity extends AppCompatActivity {
-          
+
               private static final int REQ_PICK_ZIP = 1001;
               private static final int REQ_PERM = 1002;
-          
+
               private ChatEngine engine;
               private RecyclerView recycler;
               private MsgAdapter adapter;
               private EditText input;
               private TextView tvModel, tvStatus;
               private ProgressBar progress;
-          
+
               private ModelMeta currentModel;
               // LOCALCHAT_IMPORT_THREAD_FIX：进度回调节流，3.3G / 64KB ≈ 5 万次回调
               private volatile int lastPct = -1;
-          
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   setContentView(R.layout.activity_main);
-          
+
                   engine = new ChatEngine();
-          
+
                   recycler = findViewById(R.id.recycler);
                   input = findViewById(R.id.input);
                   tvModel = findViewById(R.id.tvModel);
                   tvStatus = findViewById(R.id.tvStatus);
                   progress = findViewById(R.id.progress);
-          
+
                   adapter = new MsgAdapter();
                   recycler.setLayoutManager(new LinearLayoutManager(this));
                   recycler.setAdapter(adapter);
-          
+
                   findViewById(R.id.btnSend).setOnClickListener(v -> send());
                   findViewById(R.id.btnImport).setOnClickListener(v -> pickZip());
                   findViewById(R.id.btnSwitch).setOnClickListener(v -> showModelList());
                   tvModel.setOnClickListener(v -> showModelList());
-          
+                  findViewById(R.id.btnClear).setOnClickListener(v -> clearChat());
+
                   checkPerm();
                   handleIncomingIntent(getIntent());
                   refreshModelLabel();
+                  restoreHistory();   // LOCALCHAT_HISTORY_V3：重开自动恢复对话
               }
-          
+
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   handleIncomingIntent(intent);
               }
-          
+
               /** 处理外部"用本 App 打开 zip"的分享/打开意图 */
               private void handleIncomingIntent(Intent intent) {
                   if (intent == null || intent.getData() == null) return;
@@ -717,7 +740,7 @@ jobs:
                           .setNegativeButton("取消", null)
                           .show();
               }
-          
+
               private void checkPerm() {
                   if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
                       if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -727,7 +750,7 @@ jobs:
                       }
                   }
               }
-          
+
               private void pickZip() {
                   Intent i = new Intent(Intent.ACTION_GET_CONTENT);
                   i.setType("application/zip");
@@ -738,7 +761,7 @@ jobs:
                       Toast.makeText(this, "没有找到文件管理器", Toast.LENGTH_SHORT).show();
                   }
               }
-          
+
               @Override
               protected void onActivityResult(int req, int res, Intent data) {
                   super.onActivityResult(req, res, data);
@@ -746,7 +769,7 @@ jobs:
                       doImport(data.getData());
                   }
               }
-          
+
               private void doImport(Uri uri) {
                   progress.setVisibility(View.VISIBLE);
                   lastPct = -1;
@@ -760,7 +783,7 @@ jobs:
                               runOnUiThread(() -> tvStatus.setText(stage + " " + percent + "%"));
                           }
                       }
-          
+
                       @Override
                       public void onSuccess(ModelMeta meta) {
                           runOnUiThread(() -> {
@@ -772,7 +795,7 @@ jobs:
                               loadModel(meta);
                           });
                       }
-          
+
                       @Override
                       public void onError(String msg) {
                           runOnUiThread(() -> {
@@ -787,7 +810,7 @@ jobs:
                       }
                   })).start();
               }
-          
+
               private void showModelList() {
                   List<ModelMeta> list = ModelImporter.listModels(this);
                   if (list.isEmpty()) {
@@ -810,7 +833,7 @@ jobs:
                           })
                           .show();
               }
-          
+
               private void deleteCurrent() {
                   new AlertDialog.Builder(this)
                           .setTitle("删除模型")
@@ -826,7 +849,7 @@ jobs:
                           .setNegativeButton("取消", null)
                           .show();
               }
-          
+
               private void loadModel(ModelMeta m) {
                   tvStatus.setText("加载中…");
                   tvModel.setText(m.name);
@@ -840,7 +863,7 @@ jobs:
                       }
                   }));
               }
-          
+
               private void send() {
                   String text = input.getText().toString().trim();
                   if (TextUtils.isEmpty(text)) return;
@@ -852,36 +875,100 @@ jobs:
                   adapter.addUser(text);
                   recycler.scrollToPosition(adapter.getItemCount() - 1);
                   final int idx = adapter.addAssistant("…");
-          
+                  saveHistory();
+
                   engine.send(text, new ChatEngine.ReplyCallback() {
                       // v2.7：JNI 每次回推"到目前为止的完整回答"，直接覆盖气泡
                       @Override
                       public void onToken(String piece) {
                           runOnUiThread(() -> {
                               adapter.update(idx, piece);
-                              recycler.scrollToPosition(adapter.getItemCount() - 1);
+                              if (nearBottom()) recycler.scrollToPosition(adapter.getItemCount() - 1);
                           });
                       }
-          
+
                       @Override
                       public void onDone(String full) {
                           runOnUiThread(() -> {
                               adapter.update(idx, full);
                               recycler.scrollToPosition(adapter.getItemCount() - 1);
+                              saveHistory();
                           });
                       }
-          
+
                       @Override
                       public void onError(String msg) {
                           runOnUiThread(() -> {
                               adapter.update(idx, "[错误] " + msg);
                               tvStatus.setText("出错");
+                              saveHistory();
                           });
                       }
                   });
                   tvStatus.setText("生成中…（逐字输出）");
               }
-          
+
+              // ===== LOCALCHAT_HISTORY_V3：对话持久化 =====
+              private File historyFile() {
+                  return new File(getFilesDir(), "chat_history.json");
+              }
+
+              private void restoreHistory() {
+                  try {
+                      File f = historyFile();
+                      if (!f.exists()) return;
+                      Type t = new TypeToken<ArrayList<MsgAdapter.Item>>(){}.getType();
+                      List<MsgAdapter.Item> saved = new Gson().fromJson(new FileReader(f), t);
+                      if (saved == null || saved.isEmpty()) return;
+                      adapter.replaceAll(saved);
+                      // 把历史灌回引擎，重开后模型才不会失忆
+                      List<ChatMessage> msgs = new ArrayList<>();
+                      for (MsgAdapter.Item it : saved) {
+                          if (it.role != ChatMessage.ROLE_SYSTEM && it.text != null) {
+                              msgs.add(new ChatMessage(it.role, it.text));
+                          }
+                      }
+                      engine.restoreHistory(msgs);
+                      recycler.scrollToPosition(adapter.getItemCount() - 1);
+                  } catch (Exception ignored) { }
+              }
+
+              private void saveHistory() {
+                  try {
+                      FileWriter w = new FileWriter(historyFile());
+                      new Gson().toJson(adapter.getItems(), w);
+                      w.close();
+                  } catch (Exception ignored) { }
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  saveHistory();   // 切后台也落盘，防系统回收丢对话
+              }
+
+              private void clearChat() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("清空对话")
+                          .setMessage("删除本机保存的全部聊天记录？模型文件不会被删除。")
+                          .setPositiveButton("清空", (d, w) -> {
+                              adapter.clear();
+                              engine.clearHistory();
+                              File f = historyFile();
+                              if (f.exists()) f.delete();
+                              tvStatus.setText("对话已清空");
+                              Toast.makeText(this, "对话已清空", Toast.LENGTH_SHORT).show();
+                          })
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private boolean nearBottom() {
+                  LinearLayoutManager lm = (LinearLayoutManager) recycler.getLayoutManager();
+                  if (lm == null) return true;
+                  return lm.findLastVisibleItemPosition() >= adapter.getItemCount() - 2;
+              }
+
               private void refreshModelLabel() {
                   List<ModelMeta> list = ModelImporter.listModels(this);
                   if (list.isEmpty()) {
@@ -893,36 +980,37 @@ jobs:
                       tvStatus.setText("点击可切换 / 加载");
                   }
               }
-          
+
               // ============ 聊天列表适配器 ============
               static class MsgAdapter extends RecyclerView.Adapter<MsgAdapter.VH> {
                   private final List<Item> items = new ArrayList<>();
-          
+
                   static class Item {
                       int role;
                       String text;
+                      Item() { }   // Gson 反序列化需要无参构造
                       Item(int r, String t) {
                           role = r;
                           text = t;
                       }
                   }
-          
+
                   static class VH extends RecyclerView.ViewHolder {
                       TextView tv;
-          
+
                       VH(View v) {
                           super(v);
                           tv = v.findViewById(R.id.tvMsg);
                       }
                   }
-          
+
                   @Override
                   public VH onCreateViewHolder(ViewGroup p, int vt) {
                       View v = LayoutInflater.from(p.getContext())
                               .inflate(R.layout.item_msg, p, false);
                       return new VH(v);
                   }
-          
+
                   @Override
                   public void onBindViewHolder(VH h, int pos) {
                       Item it = items.get(pos);
@@ -936,52 +1024,276 @@ jobs:
                           flp.gravity = android.view.Gravity.END;
                       } else if (it.role == ChatMessage.ROLE_ASSISTANT) {
                           h.tv.setBackgroundResource(R.drawable.bubble_ai);
-                          h.tv.setTextColor(0xFF111111);
+                          h.tv.setTextColor(0xFFE8ECF7);
                           flp.gravity = android.view.Gravity.START;
                       } else {
                           h.tv.setBackgroundResource(R.drawable.bubble_sys);
-                          h.tv.setTextColor(0xFF666666);
+                          h.tv.setTextColor(0xFF8B93A8);
                           flp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
                       }
                       h.tv.setLayoutParams(flp);
                   }
-          
+
                   @Override
                   public int getItemCount() {
                       return items.size();
                   }
-          
+
                   int addUser(String s) {
                       items.add(new Item(ChatMessage.ROLE_USER, s));
                       notifyItemInserted(items.size() - 1);
                       return items.size() - 1;
                   }
-          
+
                   int addAssistant(String s) {
                       items.add(new Item(ChatMessage.ROLE_ASSISTANT, s));
                       notifyItemInserted(items.size() - 1);
                       return items.size() - 1;
                   }
-          
+
                   void addSystem(String s) {
                       items.add(new Item(ChatMessage.ROLE_SYSTEM, s));
                       notifyItemInserted(items.size() - 1);
                   }
-          
+
                   void update(int idx, String s) {
                       if (idx >= 0 && idx < items.size()) {
                           items.get(idx).text = s;
                           notifyItemChanged(idx);
                       }
                   }
-          
+
                   void clear() {
                       items.clear();
+                      notifyDataSetChanged();
+                  }
+
+                  List<Item> getItems() { return items; }
+
+                  void replaceAll(List<Item> saved) {
+                      items.clear();
+                      if (saved != null) items.addAll(saved);
                       notifyDataSetChanged();
                   }
               }
           }
           SRC_EOF_7
+
+          # ---- 9. LOCALCHAT_UI_V3：深色气泡 UI 资源覆盖 ----
+          cat > app/src/main/res/values/styles.xml <<'RES_EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.MaterialComponents.NoActionBar">
+                  <item name="android:statusBarColor">#0F1420</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowBackground">#0F1420</item>
+                  <item name="android:textColorPrimary">#E8ECF7</item>
+              </style>
+          </resources>
+          RES_EOF_1
+          cat > app/src/main/res/layout/activity_main.xml <<'RES_EOF_2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_UI_V3：深色气泡界面 -->
+          <androidx.constraintlayout.widget.ConstraintLayout
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#0F1420">
+
+              <LinearLayout
+                  android:id="@+id/topBar"
+                  android:layout_width="0dp"
+                  android:layout_height="56dp"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical"
+                  android:paddingStart="16dp"
+                  android:paddingEnd="8dp"
+                  android:background="#161C2B"
+                  android:elevation="2dp"
+                  app:layout_constraintTop_toTopOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent">
+
+                  <LinearLayout
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:orientation="vertical">
+                      <TextView
+                          android:id="@+id/tvModel"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="未加载模型"
+                          android:textSize="16sp"
+                          android:textStyle="bold"
+                          android:textColor="#F2F5FF" />
+                      <TextView
+                          android:id="@+id/tvStatus"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="点 + 导入模型 zip"
+                          android:textSize="12sp"
+                          android:textColor="#8B93A8" />
+                  </LinearLayout>
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      android:layout_width="24dp"
+                      android:layout_height="24dp"
+                      android:visibility="gone"
+                      android:indeterminateTint="#3B6BFF"
+                      android:indeterminate="true" />
+
+                  <TextView
+                      android:id="@+id/btnClear"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="清空"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
+                  <ImageView
+                      android:id="@+id/btnSwitch"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:padding="8dp"
+                      android:tint="#C7D0E8"
+                      android:src="@drawable/ic_swap"
+                      android:contentDescription="切换模型" />
+
+                  <ImageView
+                      android:id="@+id/btnImport"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:padding="8dp"
+                      android:tint="#C7D0E8"
+                      android:src="@drawable/ic_add"
+                      android:contentDescription="导入模型" />
+              </LinearLayout>
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/recycler"
+                  android:layout_width="0dp"
+                  android:layout_height="0dp"
+                  android:clipToPadding="false"
+                  android:padding="12dp"
+                  app:layout_constraintTop_toBottomOf="@id/topBar"
+                  app:layout_constraintBottom_toTopOf="@id/inputBar"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent" />
+
+              <LinearLayout
+                  android:id="@+id/inputBar"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical"
+                  android:padding="8dp"
+                  android:background="#161C2B"
+                  android:elevation="2dp"
+                  app:layout_constraintBottom_toBottomOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent">
+
+                  <EditText
+                      android:id="@+id/input"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:minHeight="46dp"
+                      android:maxLines="4"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:hint="输入消息…"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="15sp" />
+
+                  <ImageView
+                      android:id="@+id/btnSend"
+                      android:layout_width="44dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="8dp"
+                      android:padding="10dp"
+                      android:tint="#3B6BFF"
+                      android:src="@drawable/ic_send"
+                      android:contentDescription="发送" />
+              </LinearLayout>
+
+          </androidx.constraintlayout.widget.ConstraintLayout>
+          RES_EOF_2
+          cat > app/src/main/res/layout/item_msg.xml <<'RES_EOF_3'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:paddingStart="4dp"
+              android:paddingEnd="4dp"
+              android:paddingTop="5dp"
+              android:paddingBottom="5dp">
+
+              <TextView
+                  android:id="@+id/tvMsg"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="start"
+                  android:maxWidth="300dp"
+                  android:paddingStart="14dp"
+                  android:paddingEnd="14dp"
+                  android:paddingTop="10dp"
+                  android:paddingBottom="10dp"
+                  android:textSize="15sp"
+                  android:lineSpacingExtra="3dp"
+                  android:textIsSelectable="true" />
+          </FrameLayout>
+          RES_EOF_3
+          cat > app/src/main/res/drawable/bubble_user.xml <<'RES_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#3B6BFF" />
+              <corners
+                  android:topLeftRadius="18dp"
+                  android:topRightRadius="18dp"
+                  android:bottomLeftRadius="18dp"
+                  android:bottomRightRadius="6dp" />
+          </shape>
+          RES_EOF_4
+          cat > app/src/main/res/drawable/bubble_ai.xml <<'RES_EOF_5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#222B45" />
+              <stroke android:width="1dp" android:color="#2E3A5C" />
+              <corners
+                  android:topLeftRadius="18dp"
+                  android:topRightRadius="18dp"
+                  android:bottomLeftRadius="6dp"
+                  android:bottomRightRadius="18dp" />
+          </shape>
+          RES_EOF_5
+          cat > app/src/main/res/drawable/bubble_sys.xml <<'RES_EOF_6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#2A2F45" />
+              <corners android:radius="14dp" />
+          </shape>
+          RES_EOF_6
+          cat > app/src/main/res/drawable/bg_input.xml <<'RES_EOF_7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#202842" />
+              <stroke android:width="1dp" android:color="#2E3A5C" />
+              <corners android:radius="23dp" />
+          </shape>
+          RES_EOF_7
+
 
           # ---- 8. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
           cat > app/src/main/java/com/localchat/app/util/ModelImporter.java <<'SRC_EOF_8'
@@ -1202,11 +1514,11 @@ jobs:
               print("CMake already patched")
           PY
 
-          echo "=== v2.7.1 源码注入完成 ==="
+          echo "=== v3.0 源码注入完成 ==="
           grep -n "versionCode\|versionName" app/build.gradle
           grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
 
-      - name: Verify v2.7.1 patch
+      - name: Verify v3.0 patch
         run: |
           set -e
           JNI=app/src/main/jni/llama_jni.cpp
@@ -1224,8 +1536,8 @@ jobs:
           echo "--- f. 日志改用 logcat ---"
           grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
           echo "--- 版本号 2.7.1 ---"
-          grep -n 'versionCode 28' app/build.gradle
-          grep -n 'versionName "2.7.1"' app/build.gradle
+          grep -n 'versionCode 30' app/build.gradle
+          grep -n 'versionName "3.0"' app/build.gradle
           echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
           grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
             && echo "OK: 已预填空思考块" || { echo "::error::仍会进 thinking 模式"; exit 1; }
@@ -1235,6 +1547,17 @@ jobs:
           grep -n "cparams.type_k = GGML_TYPE_Q8_0" "$JNI" && echo "OK: KV cache q8_0" || { echo "::error::KV 未量化"; exit 1; }
           grep -n "i % 3 == 0" "$JNI" && echo "OK: UI 回推节流" || { echo "::error::未节流"; exit 1; }
           grep -n "Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()))" app/src/main/java/com/localchat/app/llm/ChatEngine.java && echo "OK: 线程锁 4" || { echo "::error::线程数未锁定"; exit 1; }
+          echo "--- i. v3.0 深色气泡 UI + 对话持久化 ---"
+          grep -n "LOCALCHAT_HISTORY_V3" app/src/main/java/com/localchat/app/ui/MainActivity.java \
+            && echo "OK: 对话落盘/恢复/清空" || { echo "::error::持久化缺失"; exit 1; }
+          grep -n "LOCALCHAT_UI_V3" app/src/main/res/layout/activity_main.xml \
+            && echo "OK: 深色气泡界面已注入" || { echo "::error::UI 资源缺失"; exit 1; }
+          grep -n "restoreHistory" app/src/main/java/com/localchat/app/llm/ChatEngine.java \
+            && echo "OK: 引擎可恢复历史" || { echo "::error::引擎历史未接上"; exit 1; }
+          grep -n "id/btnClear" app/src/main/res/layout/activity_main.xml \
+            && echo "OK: 清空按钮存在" || { echo "::error::清空按钮缺失"; exit 1; }
+          grep -n "@+id/btnClear" app/src/main/res/layout/activity_main.xml \
+            && echo "OK: 清空按钮 id 正确" || { echo "::error::清空按钮 id 错误"; exit 1; }
           echo "--- 导入线程 / 解压进度 / UI 流式 ---"
           grep -n "LOCALCHAT_IMPORT_THREAD_FIX" app/src/main/java/com/localchat/app/ui/MainActivity.java
           grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java
@@ -1283,15 +1606,15 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Rename APK to v2.8
+      - name: Rename APK to v3.0
         if: success()
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v2.7.1.apk
-          ls -la LocalChat-v2.8.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.0.apk
+          ls -la LocalChat-v3.0.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LocalChat-v2.8
-          path: LocalChat-v2.8.apk
+          name: LocalChat-v3.0
+          path: LocalChat-v3.0.apk
           if-no-files-found: error
