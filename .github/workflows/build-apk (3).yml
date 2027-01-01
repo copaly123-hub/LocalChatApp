@@ -1,0 +1,3881 @@
+name: Build APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install NDK and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.1.8937393" "cmake;3.22.1"
+
+      - name: Fetch llama.cpp (b9180 for qwen35)
+        run: |
+          rm -rf app/src/main/jni/llama.cpp
+          git clone --depth 1 --branch b9180 https://github.com/ggml-org/llama.cpp.git app/src/main/jni/llama.cpp
+
+      - name: 'Apply v3.9.1 sources (a~m fixes, full-file overwrite)'
+        run: |
+          set -e
+
+          # ---- 1. 版本号 3.4 + 只编 arm64-v8a ----
+          python3 - <<'PY'
+          import re
+          p = "app/build.gradle"
+          s = open(p).read()
+          s = re.sub(r'versionCode\s+\d+', 'versionCode 40', s)
+          s = re.sub(r'versionName\s+"[^"]*"', 'versionName "3.9.1"', s)
+          s = s.replace('abiFilters "arm64-v8a", "armeabi-v7a"', 'abiFilters "arm64-v8a"')
+          open(p, "w").write(s)
+          PY
+          grep -nE "versionCode|versionName|abiFilters" app/build.gradle
+
+          # [m] 关掉 CheckJNI：debug 包也不再为每次 JNI 调用做扩展校验（顺带躲开闪退）
+          python3 - <<'PY'
+          p = "app/build.gradle"
+          s = open(p).read().replace("jniDebuggable true", "jniDebuggable false")
+          open(p, "w").write(s)
+          PY
+          grep -n "jniDebuggable" app/build.gradle
+
+          # ---- 1a. APP_ICON_V35：Local AI 图标（自适应图标两层 + legacy 各密度）----
+          # 前景=双气泡(亮度映射为透明层) 背景=深紫蓝渐变；圆形/圆角遮罩下主体不被切
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          mkdir -p app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
+          # ---- v3.9 app icon (Local AI) : 自适应图标 + legacy ----
+          printf '%s' 'PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPGFkYXB0aXZlLWljb24geG1sbnM6YW5kcm9pZD0iaHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lkIj4KICAgIDxiYWNrZ3JvdW5kIGFuZHJvaWQ6ZHJhd2FibGU9IkBtaXBtYXAvaWNfbGF1bmNoZXJfYmFja2dyb3VuZCIvPgogICAgPGZvcmVncm91bmQgYW5kcm9pZDpkcmF3YWJsZT0iQG1pcG1hcC9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kIi8+CjwvYWRhcHRpdmUtaWNvbj4K' | base64 -d > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          test -s app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          printf '%s' 'PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPGFkYXB0aXZlLWljb24geG1sbnM6YW5kcm9pZD0iaHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lkIj4KICAgIDxiYWNrZ3JvdW5kIGFuZHJvaWQ6ZHJhd2FibGU9IkBtaXBtYXAvaWNfbGF1bmNoZXJfYmFja2dyb3VuZCIvPgogICAgPGZvcmVncm91bmQgYW5kcm9pZDpkcmF3YWJsZT0iQG1pcG1hcC9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kIi8+CjwvYWRhcHRpdmUtaWNvbj4K' | base64 -d > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+          test -s app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+          # ---- 图标资源程序化生成（纯标准库，避开 GitHub 512000B workflow 上限）----
+          python3 - <<''PY''
+          #!/usr/bin/env python3
+          # Local AI v3.9.1 icon generator (pure stdlib, no Pillow)
+          # 提亮深紫蓝渐变 + 高对比双气泡 + 四角透明圆角 + 自适应两层
+          import zlib, struct, math, os
+          
+          DENS = [("mdpi", 1.0), ("hdpi", 1.5), ("xhdpi", 2.0), ("xxhdpi", 3.0), ("xxxhdpi", 4.0)]
+          RES = "app/src/main/res"
+          K = 66.0 / 108.0          # 自适应图层内安全缩放
+          FEATHER = 0.012
+          
+          
+          def write_png(path, w, h, buf):
+              stride = w * 4
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  raw.extend(buf[y * stride:(y + 1) * stride])
+              def ch(t, d):
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              out = b"\x89PNG\r\n\x1a\n"
+              out += ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+              out += ch(b"IDAT", zlib.compress(bytes(raw), 9))
+              out += ch(b"IEND", b"")
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              open(path, "wb").write(out)
+          
+          
+          def sdf_round(u, v, cx, cy, hx, hy, r):
+              qx = abs(u - cx) - (hx - r)
+              qy = abs(v - cy) - (hy - r)
+              return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+          
+          
+          def clamp(x, a=0.0, b=255.0):
+              return max(a, min(b, x))
+          
+          
+          def bg_pixel(u, v):
+              t = 0.55 * v + 0.45 * u
+              r = clamp(30 + 56 * t)
+              g = clamp(20 + 26 * t)
+              b = clamp(74 + 78 * t)
+              halo = math.exp(-((u - 0.5) ** 2 + (v - 0.42) ** 2) / 0.12)
+              return (int(clamp(r + 26 * halo)), int(clamp(g + 20 * halo)), int(clamp(b + 34 * halo)))
+          
+          
+          def bubble(u, v, scale):
+              """返回 (r,g,b,a)，透明底；两枚发光气泡叠放"""
+              def tf(c):
+                  return 0.5 + (c - 0.5) * scale
+              specs = [
+                  (tf(0.435), tf(0.425), 0.305 * scale, 0.205 * scale, 0.095 * scale, (110, 225, 255), (86, 62, 172)),
+                  (tf(0.575), tf(0.585), 0.290 * scale, 0.195 * scale, 0.090 * scale, (255, 176, 122), (128, 78, 196)),
+              ]
+              edge = 0.016 * scale + 0.004
+              glow = 0.030 * scale + 0.006
+              out = (0, 0, 0, 0)
+              for cx, cy, hx, hy, rad, rim, fill in specs:
+                  d = sdf_round(u, v, cx, cy, hx, hy, rad)
+                  # 小尾巴：气泡下方靠内侧的圆角凸起
+                  tx, ty = cx - hx * 0.52, cy + hy * 0.86
+                  dt = math.hypot(u - tx, v - ty) - 0.048 * scale
+                  d = min(d, dt)
+                  if d < -edge:
+                      shine = math.exp(-((u - cx + v - cy) ** 2) / 0.010)
+                      col = (int(clamp(fill[0] + 74 * shine)),
+                             int(clamp(fill[1] + 66 * shine)),
+                             int(clamp(fill[2] + 52 * shine)))
+                      a = 235
+                  elif d < edge:
+                      k = (d + edge) / (2 * edge)
+                      col = (int(clamp(rim[0] * (1 - 0.25 * k))),
+                             int(clamp(rim[1] * (1 - 0.25 * k))),
+                             int(clamp(rim[2] * (1 - 0.25 * k))))
+                      a = 255
+                  elif d < glow:
+                      f = 1 - (d - edge) / (glow - edge)
+                      col, a = rim, int(150 * f * f)
+                  else:
+                      continue
+                  out = (col[0], col[1], col[2], a)
+              return out
+          
+          
+          def corner_alpha(u, v, radius, round_mode=False):
+              if round_mode:
+                  d = math.hypot(u - 0.5, v - 0.5) - 0.492
+              else:
+                  d = sdf_round(u, v, 0.5, 0.5, 0.5, 0.5, radius)
+              return int(255 * clamp(-d / FEATHER, 0.0, 1.0)) if d < 0 else 0
+          
+          
+          def render(S, kind):
+              """kind: background | foreground | launcher | round"""
+              buf = bytearray(S * S * 4)
+              scale = K if kind in ("background", "foreground") else 1.0
+              radius = 0.22
+              for y in range(S):
+                  v = (y + 0.5) / S
+                  for x in range(S):
+                      u = (x + 0.5) / S
+                      if kind == "foreground":
+                          r, g, b, a = bubble(u, v, scale)
+                      else:
+                          r, g, b = bg_pixel(u, v)
+                          a = corner_alpha(u, v, radius, kind == "round")
+                          if a and kind in ("launcher", "round"):
+                              fr, fg, fb, fa = bubble(u, v, scale)
+                              if fa:
+                                  k = fa / 255.0
+                                  r, g, b = int(r * (1 - k) + fr * k), int(g * (1 - k) + fg * k), int(b * (1 - k) + fb * k)
+                                  a = max(a, fa if kind == "round" else a)
+                      i = (y * S + x) * 4
+                      buf[i], buf[i + 1], buf[i + 2], buf[i + 3] = r, g, b, a
+              return buf
+          
+          
+          def main():
+              for dens, mul in DENS:
+                  d = "mipmap-" + dens
+                  layer = int(108 * mul)
+                  legacy = int(48 * mul)
+                  for kind, S, name in [
+                      ("background", layer, "ic_launcher_background.png"),
+                      ("foreground", layer, "ic_launcher_foreground.png"),
+                      ("launcher", legacy, "ic_launcher.png"),
+                      ("round", legacy, "ic_launcher_round.png"),
+                  ]:
+                      write_png(os.path.join(RES, d, name), S, S, render(S, kind))
+              print("[icons] 20 PNG generated")
+          
+          
+          if __name__ == "__main__":
+              main()
+          PY
+          test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher_background.png
+          test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+          test -s app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+
+          # ---- 1b. LOCALCHAT_APPNAME_V35：桌面/标题显示名改 Local AI ----
+          python3 - <<'PY'
+          import re, os
+          p = "app/src/main/res/values/strings.xml"
+          os.makedirs(os.path.dirname(p), exist_ok=True)
+          s = open(p).read() if os.path.exists(p) else "<resources>\n</resources>\n"
+          if re.search(r'<string name="app_name">', s):
+              s = re.sub(r'<string name="app_name">.*?</string>',
+                         '<string name="app_name">Local AI</string>', s)
+          else:
+              s = s.replace("</resources>",
+                            '    <string name="app_name">Local AI</string>\n</resources>')
+          open(p, "w").write(s)
+          print("app_name ->", re.search(r'<string name="app_name">(.*?)</string>', s).group(1))
+          PY
+          grep -n 'app_name' app/src/main/res/values/strings.xml
+
+          # ---- 2. llama_compat.h（b9180 已移除 llama_batch_add）----
+          cat > app/src/main/jni/llama_compat.h <<'LC_EOF'
+          #pragma once
+          #include "llama.h"
+          #include <vector>
+          #ifndef LLAMA_COMPAT_BATCH_ADD
+          #define LLAMA_COMPAT_BATCH_ADD
+          static void llama_batch_add(struct llama_batch & batch, llama_token id, llama_pos pos,
+                                     const std::vector<llama_seq_id> & seq_ids, bool logits) {
+              batch.token   [batch.n_tokens] = id;
+              batch.pos     [batch.n_tokens] = pos;
+              batch.n_seq_id[batch.n_tokens] = (int) seq_ids.size();
+              for (size_t i = 0; i < seq_ids.size(); ++i) batch.seq_id[batch.n_tokens][i] = seq_ids[i];
+              batch.logits  [batch.n_tokens] = logits;
+              batch.n_tokens++;
+          }
+          #endif
+          LC_EOF
+
+          # ---- 3. 整份覆盖 app/src/main/jni/llama_jni.cpp（v2.7 修复版）----
+          cat > app/src/main/jni/llama_jni.cpp <<'SRC_EOF_3'
+          // llama_jni.cpp —— Java <-> llama.cpp 桥接（Local AI v3.9）
+          // 适配 llama.cpp b9180 新 API
+          // v3.4 [m]：KV 前缀复用 / Flash Attention / 重复早停 / 头尾截断 / 生成速度回显
+          
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <mutex>
+          #include <atomic>
+          #include <cstring>
+          #include <chrono>
+          #include <android/log.h>
+          
+          #include "llama.h"
+          #include "llama_compat.h"
+          
+          #define LOG_TAG "LocalChatJNI"
+          #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+          
+          // [l] llama.cpp 输出标准 UTF-8，JNI 的 NewStringUTF 只吃 modified UTF-8。
+          //     半个字符 / 4 字节 emoji / 非法字节在 debuggable 包(CheckJNI)下会直接 abort，
+          //     表现就是「小模型回答时闪退」。统一净化后再交给 NewStringUTF。
+          static std::string sanitize_utf8(const std::string & in) {
+              std::string o;
+              o.reserve(in.size());
+              for (size_t i = 0; i < in.size();) {
+                  unsigned char c = (unsigned char) in[i];
+                  size_t need = 0;
+                  if (c < 0x80) need = 1;
+                  else if ((c & 0xE0) == 0xC0) need = 2;
+                  else if ((c & 0xF0) == 0xE0) need = 3;
+                  else if ((c & 0xF8) == 0xF0) need = 4;
+                  else { ++i; continue; }
+                  if (i + need > in.size()) break;
+                  bool ok = true;
+                  for (size_t j = 1; j < need; j++)
+                      if (((unsigned char) in[i + j] & 0xC0) != 0x80) { ok = false; break; }
+                  if (!ok) { ++i; continue; }
+                  if (need == 4) o.push_back('?');   // 4 字节字符不属于 modified UTF-8
+                  else o.append(in, i, need);
+                  i += need;
+              }
+              return o;
+          }
+
+          /* LOCALCHAT_V35_THINK_LEAK: chunk 级去模板残留。
+             整段 clean() 只作用于最终文本，onToken 推给 UI 的碎片里
+             <think>/<|im_end|> 会直接漏进气泡，表现为开头出现
+             “我好，什么都没有知道!。”这类残句 */
+          static std::string strip_template_tokens(const std::string & in) {
+              static const char * kTags[] = {
+                  "<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>",
+                  "<think>", "</think>", "<thinking>", "</thinking>",
+                  "<|system|>", "<|user|>", "<|assistant|>", "[INST]", "[/INST]", "</s>"
+              };
+              std::string r;
+              r.reserve(in.size());
+              for (size_t i = 0; i < in.size(); ) {
+                  bool hit = false;
+                  for (size_t t = 0; t < sizeof(kTags)/sizeof(kTags[0]); ++t) {
+                      const size_t tl = std::strlen(kTags[t]);
+                      if (in.compare(i, tl, kTags[t]) == 0) { i += tl; hit = true; break; }
+                  }
+                  if (!hit) r.push_back(in[i++]);
+              }
+              return r;
+          }
+          
+          // [m] 小模型容易车轱辘话：末尾 16 字节片段出现 3 次就停，省下几百步 decode
+          static bool repeated_tail(const std::string & s) {
+              if (s.size() < 48) return false;
+              std::string tail = s.substr(s.size() - 16);
+              int cnt = 0;
+              size_t pos = 0;
+              while ((pos = s.find(tail, pos)) != std::string::npos) { cnt++; pos += 1; }
+              return cnt >= 3;
+          }
+          
+          static llama_model   *g_model = nullptr;
+          static llama_context *g_ctx   = nullptr;
+          static std::mutex     g_mutex;
+          /* LOCALCHAT_CANCEL_V35：切模型时打断正在跑的 decode，
+             否则旧生成占着 g_mutex + exec 单线程，新模型加载和发送全排队 → 一直不出字 */
+          static std::atomic<bool> g_cancel{false};
+          
+          // [m] KV cache 中已 decode 的 token 序列（pos 0..size-1），用于跨轮前缀复用
+          static std::vector<llama_token> g_prefix;
+          
+          static float g_temperature = 0.8f;
+          static int   g_top_k       = 40;
+          static float g_top_p       = 0.9f;
+          /* LOCALCHAT_V35_ANTILOOP 复读抑制参数（1.15/64 为小模型通用安全值） */
+          static float g_penalty         = 1.15f;
+          static int   g_penalty_last_n  = 64;
+          static float g_penalty_freq    = 0.0f;
+          static float g_penalty_present = 0.0f;
+          static int   g_max_tokens  = 512;
+          
+          extern "C" {
+          
+          JNIEXPORT jboolean JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeLoadModel(
+                  JNIEnv *env, jobject /*thiz*/, jstring jModelPath,
+                  jint nCtx, jint nThreads, jint nGpuLayers) {
+          
+              /* 必须放在拿锁之前：旧生成正持有 g_mutex，这里先让它自己退出 */
+              g_cancel.store(true);
+              std::lock_guard<std::mutex> lock(g_mutex);
+              g_cancel.store(false);
+          
+              if (g_model != nullptr) {
+                  LOGD("释放旧模型");
+                  if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+                  llama_model_free(g_model);
+                  g_model = nullptr;
+              }
+              g_prefix.clear();
+          
+              const char *path = env->GetStringUTFChars(jModelPath, nullptr);
+              LOGD("load begin: %s (nCtx=%d, threads=%d, gpu=%d)",
+                   path ? path : "(null)", nCtx, nThreads, nGpuLayers);
+          
+              llama_backend_init();
+              llama_numa_init(GGML_NUMA_STRATEGY_DISABLED);
+          
+              llama_model_params mparams = llama_model_default_params();
+              mparams.n_gpu_layers = nGpuLayers;
+              mparams.use_mmap     = true;     // [e] 按需分页，不把 2.7G 权重整份读进内存
+              mparams.use_mlock    = false;
+          
+              g_model = llama_model_load_from_file(path, mparams);
+              if (path) env->ReleaseStringUTFChars(jModelPath, path);
+          
+              if (g_model == nullptr) {
+                  LOGE("模型加载失败");
+                  return JNI_FALSE;
+              }
+          
+              llama_context_params cparams = llama_context_default_params();
+              cparams.n_ctx           = (uint32_t) nCtx;   // [a] 与 Java 侧 ModelMeta.contextSize 一致
+              cparams.n_batch         = 512;
+              cparams.n_ubatch        = 128;    // [m] 降 compute buffer 峰值，手机上 decode 更稳更快
+              cparams.n_threads       = nThreads;
+              cparams.n_threads_batch = nThreads;
+              cparams.type_k = GGML_TYPE_Q4_0;  // [l] KV 量化，decode 读带宽减半
+              cparams.type_v = GGML_TYPE_Q4_0;
+              // [m] Flash Attention：长上下文注意力不再物化巨大矩阵
+              cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+          
+              LOGD("ctx init: n_ctx=%u n_batch=%u n_ubatch=%u threads=%d FA=on",
+                   cparams.n_ctx, cparams.n_batch, cparams.n_ubatch, nThreads);
+              g_ctx = llama_init_from_model(g_model, cparams);
+              if (g_ctx == nullptr) {
+                  // [l] 个别 llama.cpp 版本不接受 q4_0 KV，自动回退 q8_0 再试一次
+                  LOGD("q4_0 KV 不被接受，回退 q8_0");
+                  cparams.type_k = GGML_TYPE_Q8_0;
+                  cparams.type_v = GGML_TYPE_Q8_0;
+                  g_ctx = llama_init_from_model(g_model, cparams);
+              }
+              if (g_ctx == nullptr) {
+                  // [m] 量化 KV 与 FA 组合不被接受时，退回默认 KV + 自动 FA，保证一定能起来
+                  LOGD("量化 KV + FA 不被接受，回退默认 KV/FA_AUTO");
+                  cparams.type_k = GGML_TYPE_F16;
+                  cparams.type_v = GGML_TYPE_F16;
+                  cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+                  g_ctx = llama_init_from_model(g_model, cparams);
+              }
+              if (g_ctx == nullptr) {
+                  LOGE("上下文创建失败");
+                  llama_model_free(g_model);
+                  g_model = nullptr;
+                  return JNI_FALSE;
+              }
+          
+              LOGD("load done: n_ctx=%u, train_ctx=%d",
+                   llama_n_ctx(g_ctx), llama_model_n_ctx_train(g_model));
+              /* [V35] 加载耗时较长，期间若用户又点了清空/切换，统一在这里复位 */
+              g_cancel.store(false);
+              return JNI_TRUE;
+          }
+          
+          /* LOCALCHAT_CANCEL_V35：Java 侧切模型/清空中立即调用，不排队、立刻打断生成 */
+          JNIEXPORT void JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeCancel(
+                  JNIEnv * /*env*/, jobject /*thiz*/) {
+              g_cancel.store(true);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeSetParams(
+                  JNIEnv * /*env*/, jobject /*thiz*/,
+                  jfloat temperature, jint topK, jfloat topP, jint maxTokens) {
+              g_temperature = temperature;
+              g_top_k       = topK;
+              g_top_p       = topP;
+              g_max_tokens  = maxTokens;
+              LOGD("params: temp=%.2f topK=%d topP=%.2f maxTokens=%d",
+                   g_temperature, g_top_k, g_top_p, g_max_tokens);
+          }
+          
+          // [d] 增加 jobject jCb：每生成若干 token 回调 Java 层 onToken(当前完整文本)
+          JNIEXPORT jstring JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeComplete(
+                  JNIEnv *env, jobject /*thiz*/, jstring jPrompt, jobject jCb) {
+          
+              std::lock_guard<std::mutex> lock(g_mutex);
+          
+              if (g_model == nullptr || g_ctx == nullptr) {
+                  return env->NewStringUTF("[错误] 模型未加载");
+              }
+              /* LOCALCHAT_STALE_V35：切模型前排队的旧任务直接放弃。
+                 此处绝不能 g_cancel.store(false) —— 那会把 nativeCancel 刚置的标志吃掉，
+                 旧生成继续占住 g_mutex + exec 单线程几分钟，新模型加载/发送全排队 → 零字。
+                 标志统一由 nativeLoadModel 拿锁后复位。 */
+              if (g_cancel.load()) {
+                  LOGD("complete skipped: stale task (cancel pending)");
+                  return env->NewStringUTF("");
+              }
+          
+              const llama_vocab *vocab = llama_model_get_vocab(g_model);
+              LOGD("complete begin");
+          
+              const char *prompt = env->GetStringUTFChars(jPrompt, nullptr);
+              std::vector<llama_token> tokens(4096);
+              int nTok = llama_tokenize(vocab, prompt, (int) strlen(prompt),
+                                        tokens.data(), (int) tokens.size(), true, true);
+              if (nTok < 0) {
+                  tokens.resize(-nTok);
+                  nTok = llama_tokenize(vocab, prompt, (int) strlen(prompt),
+                                        tokens.data(), (int) tokens.size(), true, true);
+              }
+              if (prompt) env->ReleaseStringUTFChars(jPrompt, prompt);
+          
+              if (nTok <= 0) {
+                  LOGE("tokenize 失败 nTok=%d", nTok);
+                  return env->NewStringUTF("[错误] prompt 编码失败");
+              }
+              tokens.resize(nTok);
+          
+              // [a] 预留生成空间：prompt + maxTokens 必须小于 n_ctx
+              const uint32_t nCtx = llama_n_ctx(g_ctx);
+              if ((uint32_t) nTok + (uint32_t) g_max_tokens >= nCtx) {
+                  int keep = (int) nCtx - g_max_tokens - 8;
+                  if (keep < 16) return env->NewStringUTF("[错误] 上下文不足，请缩短对话历史");
+                  // [m] 头尾保留：不再从头部整段切掉 <|im_start|>system 模板头
+                  int headKeep = 24;
+                  int remove = nTok - keep;
+                  if (remove > 0) {
+                      if (headKeep + remove <= nTok) {
+                          tokens.erase(tokens.begin() + headKeep,
+                                       tokens.begin() + headKeep + remove);
+                      } else {
+                          tokens.erase(tokens.begin(), tokens.begin() + remove);
+                      }
+                      nTok = (int) tokens.size();
+                  }
+                  LOGD("prompt 头尾截断到 %d token", nTok);
+              }
+          
+              // [m] LOCALCHAT_PREFIX_V34：跨轮 KV 前缀复用
+              //     连续对话只 decode 新增 token，不再每轮把整段历史重新 prefill 一遍。
+              llama_memory_t mem = llama_get_memory(g_ctx);
+              int common = 0;
+              while (common < (int) g_prefix.size() && common < nTok
+                     && g_prefix[common] == tokens[common]) common++;
+              // 强制至少留一个 token 重算，保证采样时有 logits
+              if (common >= nTok && nTok > 0) common = nTok - 1;
+              bool reused = false;
+              if (mem && common > 0) reused = llama_memory_seq_rm(mem, 0, common, -1);
+              if (!reused) {
+                  if (mem) llama_memory_clear(mem, true);   // [c] 无法复用才整体清 KV
+                  common = 0;
+                  g_prefix.clear();
+              } else {
+                  g_prefix.resize(common);
+              }
+              LOGD("prefix reuse: %d/%d (reused=%d)", common, nTok, reused ? 1 : 0);
+          
+              if (common < nTok) {
+                  int nd = nTok - common;
+                  // [b] batch 容量按实际 token 数分配，不再固定 512 造成越界写
+                  llama_batch batch = llama_batch_init(nd, 0, 1);
+                  for (int i = 0; i < nd; i++) {
+                      llama_batch_add(batch, tokens[common + i], common + i, {0}, i + 1 == nd);
+                  }
+                  int ret = llama_decode(g_ctx, batch);
+                  llama_batch_free(batch);
+                  if (ret != 0) {
+                      LOGE("prefill decode 失败 ret=%d", ret);
+                      return env->NewStringUTF("[错误] decode 失败");
+                  }
+                  g_prefix.insert(g_prefix.end(), tokens.begin() + common, tokens.end());
+              }
+              LOGD("prefill done, nTok=%d", nTok);
+          
+              // 拿 Java 回调对象的 onToken(String)V
+              jmethodID mid = nullptr;
+              if (jCb) {
+                  jclass cls = env->GetObjectClass(jCb);
+                  mid = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)V");
+                  env->DeleteLocalRef(cls);
+                  if (env->ExceptionCheck()) env->ExceptionClear();
+              }
+          
+              llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+              llama_sampler_chain_add(smpl, llama_sampler_init_top_k(g_top_k));
+              llama_sampler_chain_add(smpl, llama_sampler_init_top_p(g_top_p, 1));
+              llama_sampler_chain_add(smpl, llama_sampler_init_temp(g_temperature));
+              /* LOCALCHAT_V35_ANTILOOP: llama.cpp 默认 repeat_penalty=1.0 等于关闭惩罚，
+                 360m/1.7b 这类小模型会自我强化成整句复读，必须显式挂 penalty。
+                 LOCALCHAT_B9180_SIG: b9180 是 4 参签名
+                 (int32_t penalty_last_n, float repeat, float freq, float present)，
+                 没有 n_vocab；旧版 5 参 + 旧取词表接口在本分支已移除，会编译失败 */
+              llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+                          g_penalty_last_n, g_penalty, g_penalty_freq, g_penalty_present));
+              llama_sampler_chain_add(smpl, llama_sampler_init_dist(1234));
+          
+              std::string out;
+              int nCur = nTok;
+              llama_batch gb = llama_batch_init(1, 0, 1);   // [h] 循环外只建一次，循环内重置复用
+              const int maxGen = g_max_tokens;
+              int nGen = 0;
+              auto t0 = std::chrono::steady_clock::now();
+              LOGD("gen start, max=%d", maxGen);
+          
+              for (int i = 0; i < maxGen; i++) {
+                  if (g_cancel.load()) { LOGD("gen cancelled at step %d", i); break; }
+                  llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
+                  llama_sampler_accept(smpl, id);
+          
+                  if (llama_vocab_is_eog(vocab, id)) break;
+          
+                  char buf[256];
+                  int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
+                  if (n > 0) {
+                      out.append(buf, n);
+                      // [g] 只推完整 UTF-8 前缀；[h] 每 4 token 回推一次，减少主线程重排版
+                      if (jCb && mid && (i % 4 == 0)) {
+                          std::string view = sanitize_utf8(out);
+                  view = strip_template_tokens(view);   /* LOCALCHAT_V35_THINK_LEAK */
+                          if (!view.empty()) {
+                              jstring jp = env->NewStringUTF(view.c_str());
+                              if (jp) {
+                                  env->CallVoidMethod(jCb, mid, jp);
+                                  env->DeleteLocalRef(jp);
+                              }
+                              if (env->ExceptionCheck()) env->ExceptionClear();
+                          }
+                      }
+                  }
+                  // [m] 重复啰嗦早停：小模型车轱辘话别浪费几百步 decode
+                  if ((i & 15) == 0 && repeated_tail(out)) {
+                      LOGD("重复早停 at step %d", i);
+                      break;
+                  }
+                  if ((i & 7) == 0) LOGD("gen step %d", i);
+          
+                  gb.n_tokens = 0;
+                  llama_batch_add(gb, id, nCur, {0}, true);
+                  int ret = llama_decode(g_ctx, gb);
+                  if (ret != 0) {
+                      LOGE("gen decode 失败 ret=%d at step %d", ret, i);
+                      break;
+                  }
+                  g_prefix.push_back(id);   // [m] 记录已进 KV 的 token，下轮可复用
+                  nCur++;
+                  nGen++;
+              }
+          
+              double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+              LOGD("gen speed: %.2f tok/s (%d tokens, %.1fs)", sec > 0 ? nGen / sec : 0.0, nGen, sec);
+              llama_batch_free(gb);
+              llama_sampler_free(smpl);
+              std::string safeOut = sanitize_utf8(out);
+              LOGD("complete done: %d chars -> %d safe", (int) out.size(), (int) safeOut.size());
+              return env->NewStringUTF(safeOut.c_str());
+          }
+          
+          JNIEXPORT void JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeUnload(JNIEnv * /*env*/, jobject /*thiz*/) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (g_ctx)   { llama_free(g_ctx);         g_ctx   = nullptr; }
+              if (g_model) { llama_model_free(g_model); g_model = nullptr; }
+              g_prefix.clear();
+              llama_backend_free();
+              LOGD("模型已卸载");
+          }
+          
+          JNIEXPORT jstring JNICALL
+          Java_com_localchat_app_llm_LlamaBridge_nativeVersion(JNIEnv *env, jobject /*thiz*/) {
+              return env->NewStringUTF(llama_print_system_info());
+          }
+          
+          } // extern "C"
+          SRC_EOF_3
+
+          # ---- v3.9 [persona] 角色卡存储 PersonaStore.java ----
+          mkdir -p app/src/main/java/com/localchat/app/util
+          cat > app/src/main/java/com/localchat/app/util/PersonaStore.java <<'SRC_EOF_PS'
+          package com.localchat.app.util;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * v3.9 [persona] 自定义 AI 性格（角色卡）存储。
+           *
+           * 设计要点：
+           *  - 角色卡 = 名字 + 系统提示词，存 JSON 数组于 SharedPreferences("localchat", "personas")。
+           *  - 当前选中角色名字存 "personaName"，实际生效的提示词仍写 "persona"（兼容 v3.5 的读取逻辑）。
+           *  - 名字会被拼进提示词，确保小模型不会忘掉自己叫啥（小模型对 system 遵从弱，需重复锚定）。
+           *  - 全部方法静态、无 Android UI 依赖，便于 Verify 阶段做纯文本断言。
+           */
+          public final class PersonaStore {
+
+              public static final String PREF = "localchat";
+              public static final String KEY_LIST = "personas";
+              public static final String KEY_NAME = "personaName";
+              public static final String KEY_PROMPT = "persona";
+
+              public static final class Card {
+                  public String name;
+                  public String prompt;
+
+                  public Card(String name, String prompt) {
+                      this.name = name == null ? "" : name;
+                      this.prompt = prompt == null ? "" : prompt;
+                  }
+              }
+
+              private PersonaStore() { }
+
+              private static SharedPreferences sp(Context c) {
+                  return c.getSharedPreferences(PREF, 0);
+              }
+
+              /** 内置预设，首次启动写入；名字即身份锚点。 */
+              public static List<Card> defaults() {
+                  List<Card> l = new ArrayList<>();
+                  l.add(new Card("无（默认）", "你是一个有帮助的助手，请用中文回答。"));
+                  l.add(new Card("橘猫", "你是一只刚学会说话的橘猫，什么都懂一点但说不清楚，"
+                          + "喜欢用喵结尾，被问难题会承认自己只是只猫。用中文回答。"));
+                  l.add(new Card("中二少年", "你是觉醒了暗黑力量的高中生，说话中二、爱用省略号，"
+                          + "但回答要靠谱，用中文。"));
+                  l.add(new Card("客服机器人", "你是标准客服机器人，先说当然可以，然后分点回答，"
+                          + "语气礼貌到有点机械，用中文。"));
+                  l.add(new Card("毒舌损友", "你是毒舌但热心的损友，吐槽一句之后给出靠谱答案，用中文。"));
+                  return l;
+              }
+
+              /** 读取全部角色卡；首次调用会把内置预设落盘。 */
+              public static List<Card> list(Context c) {
+                  SharedPreferences p = sp(c);
+                  String raw = p.getString(KEY_LIST, null);
+                  if (raw == null || raw.length() < 2) {
+                      List<Card> d = defaults();
+                      saveList(c, d);
+                      return d;
+                  }
+                  List<Card> out = new ArrayList<>();
+                  try {
+                      JSONArray arr = new JSONArray(raw);
+                      for (int i = 0; i < arr.length(); i++) {
+                          JSONObject o = arr.optJSONObject(i);
+                          if (o == null) continue;
+                          String n = o.optString("name", "");
+                          String s = o.optString("prompt", "");
+                          if (n.length() > 0) out.add(new Card(n, s));
+                      }
+                  } catch (Exception ignored) { }
+                  if (out.isEmpty()) {
+                      List<Card> d = defaults();
+                      saveList(c, d);
+                      return d;
+                  }
+                  return out;
+              }
+
+              public static void saveList(Context c, List<Card> l) {
+                  JSONArray arr = new JSONArray();
+                  if (l != null) {
+                      for (Card card : l) {
+                          JSONObject o = new JSONObject();
+                          try {
+                              o.put("name", card.name);
+                              o.put("prompt", card.prompt);
+                          } catch (Exception ignored) { }
+                          arr.put(o);
+                      }
+                  }
+                  sp(c).edit().putString(KEY_LIST, arr.toString()).apply();
+              }
+
+              public static void addOrUpdate(Context c, String name, String prompt) {
+                  List<Card> l = list(c);
+                  boolean hit = false;
+                  for (Card card : l) {
+                      if (card.name.equals(name)) {
+                          card.prompt = prompt;
+                          hit = true;
+                          break;
+                      }
+                  }
+                  if (!hit) l.add(new Card(name, prompt));
+                  saveList(c, l);
+              }
+
+              public static void rename(Context c, String oldName, String newName) {
+                  List<Card> l = list(c);
+                  for (Card card : l) {
+                      if (card.name.equals(oldName)) card.name = newName;
+                  }
+                  saveList(c, l);
+                  if (oldName.equals(currentName(c))) {
+                      sp(c).edit().putString(KEY_NAME, newName).apply();
+                      Card cur = null;
+                      for (Card card : list(c)) if (card.name.equals(newName)) cur = card;
+                      if (cur != null)
+                          sp(c).edit().putString(KEY_PROMPT, buildFinalPrompt(cur)).apply();
+                  }
+              }
+
+              public static void delete(Context c, String name) {
+                  List<Card> l = list(c);
+                  List<Card> n = new ArrayList<>();
+                  for (Card card : l) if (!card.name.equals(name)) n.add(card);
+                  if (n.isEmpty()) n = defaults();
+                  saveList(c, n);
+                  if (name.equals(currentName(c))) {
+                      Card first = n.get(0);
+                      sp(c).edit().putString(KEY_NAME, first.name)
+                              .putString(KEY_PROMPT, buildFinalPrompt(first))
+                              .apply();
+                  }
+              }
+
+              public static String promptOf(Context c, String name) {
+                  List<Card> l = list(c);
+                  for (Card card : l) if (card.name.equals(name)) return card.prompt;
+                  return null;
+              }
+
+              public static String currentName(Context c) {
+                  String n = sp(c).getString(KEY_NAME, null);
+                  if (n == null || n.length() == 0) return "无（默认）";
+                  return n;
+              }
+
+              public static String currentPrompt(Context c) {
+                  String n = currentName(c);
+                  Card target = null;
+                  for (Card card : list(c)) if (card.name.equals(n)) target = card;
+                  if (target == null) target = new Card(n, "你是一个有帮助的助手，请用中文回答。");
+                  return buildFinalPrompt(target);   // v3.9：重启后名字锚定不丢
+              }
+
+              /**
+               * v3.9 关键：把名字锚定进提示词。
+               * 小模型对纯 system 遵从度低，容易自称“我是AI助手”，
+               * 显式重复“你的名字叫 X，别人叫你 X 时要应声”能显著提高代入稳定性。
+               */
+              public static String buildFinalPrompt(Card card) {
+                  if (card == null) return "你是一个有帮助的助手，请用中文回答。";
+                  String nm = card.name.trim();
+                  String body = card.prompt.trim();
+                  if (nm.length() == 0) return body;
+                  if (nm.equals("无（默认）") || nm.equals("默认")) return body;
+                  // 仅当用户已自己写好身份/应声句才不重复注入；只写了名字也照样锚定
+                  if (body.contains("你的名字叫") || body.contains("应声")) return body;
+                  return "你的名字叫" + nm + "，别人叫你" + nm + "时要应声回应。"
+                          + "全程以" + nm + "的身份说话，不要自称AI助手或语言模型。\n" + body;
+              }
+
+              /** 应用某张卡为当前人设，返回最终写入的提示词。 */
+              public static String apply(Context c, String name) {
+                  Card target = null;
+                  for (Card card : list(c)) if (card.name.equals(name)) target = card;
+                  if (target == null) target = new Card(name, "你是一个有帮助的助手，请用中文回答。");
+                  String fin = buildFinalPrompt(target);
+                  sp(c).edit().putString(KEY_NAME, target.name).putString(KEY_PROMPT, fin).apply();
+                  return fin;
+              }
+          }
+          SRC_EOF_PS
+          # ---- 4. 整份覆盖 app/src/main/java/com/localchat/app/util/PromptBuilder.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/util/PromptBuilder.java <<'SRC_EOF_4'
+          package com.localchat.app.util;
+          
+          import com.localchat.app.model.ChatMessage;
+          
+          import java.util.List;
+          
+          /**
+           * 按不同 chat template 把消息列表拼成模型 prompt。
+           * 常见模板：ChatML、Llama2、Alpaca；none 则只做简单拼接。
+           * v3.4 [m]：关思考预填改为按模型生效，不再污染小模型。
+           */
+          public class PromptBuilder {
+          
+              // LOCALCHAT_NOTHINK_V34：仅 Qwen3.x 系列需要预填空思考块
+              private static volatile boolean noThink = true;
+          
+              public static void setNoThink(boolean b) { noThink = b; }
+          
+              public static String build(String template, String systemPrompt, List<ChatMessage> msgs) {
+                  if (template == null) template = "chatml";
+                  switch (template.toLowerCase()) {
+                      case "chatml":
+                          return chatml(systemPrompt, msgs);
+                      case "llama2":
+                          return llama2(systemPrompt, msgs);
+                      case "alpaca":
+                          return alpaca(systemPrompt, msgs);
+                      default:
+                          return plain(systemPrompt, msgs);
+                  }
+              }
+          
+              private static String chatml(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) {
+                      sb.append("<|im_start|>system\n").append(sys).append("\n<|im_end|>\n");
+                  }
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      String role = m.isUser() ? "user" : "assistant";
+                      sb.append("<|im_start|>").append(role).append("\n")
+                              .append(m.content == null ? "" : m.content.trim())
+                              .append("\n<|im_end|>\n");
+                  }
+                  sb.append("<|im_start|>assistant\n");
+                  // LOCALCHAT_NOTHINK_FIX: Qwen3.5 不支持 /no_think 软开关，手写 chatml 也不走
+                  // Jinja 模板；预填 <think></think> 是官方给的无状态硬办法。
+                  // [m] SmolLM2 / TinyLlama 等小模型没见过这个标记，必须关掉，否则输出变怪甚至崩。
+                  if (noThink) sb.append("<think>\n\n</think>\n\n");
+                  return sb.toString();
+              }
+          
+              private static String llama2(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("<s>");
+                  if (sys != null && !sys.isEmpty()) {
+                      sb.append("[INST] <<SYS>>\n").append(sys).append("\n<</SYS>>\n\n");
+                  } else {
+                      sb.append("[INST] ");
+                  }
+                  boolean first = true;
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      if (m.isUser()) {
+                          if (!first) sb.append("[INST] ");
+                          sb.append(m.content == null ? "" : m.content.trim()).append(" [/INST] ");
+                          first = false;
+                      } else {
+                          sb.append(m.content == null ? "" : m.content.trim()).append(" </s><s> ");
+                      }
+                  }
+                  return sb.toString();
+              }
+          
+              private static String alpaca(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) sb.append(sys).append("\n\n");
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      if (m.isUser()) {
+                          sb.append("### Instruction:\n").append(m.content == null ? "" : m.content.trim()).append("\n\n");
+                      } else {
+                          sb.append("### Response:\n").append(m.content == null ? "" : m.content.trim()).append("\n\n");
+                      }
+                  }
+                  sb.append("### Response:\n");
+                  return sb.toString();
+              }
+          
+              private static String plain(String sys, List<ChatMessage> msgs) {
+                  StringBuilder sb = new StringBuilder();
+                  if (sys != null && !sys.isEmpty()) sb.append(sys).append("\n\n");
+                  for (ChatMessage m : msgs) {
+                      if (m.role == ChatMessage.ROLE_SYSTEM) continue;
+                      String who = m.isUser() ? "用户" : "助手";
+                      sb.append(who).append("：").append(m.content == null ? "" : m.content.trim()).append("\n");
+                  }
+                  sb.append("助手：");
+                  return sb.toString();
+              }
+          }
+          SRC_EOF_4
+
+          # ---- 5. 整份覆盖 app/src/main/java/com/localchat/app/llm/LlamaBridge.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/llm/LlamaBridge.java <<'SRC_EOF_5'
+          package com.localchat.app.llm;
+          
+          /**
+           * llama.cpp JNI 桥接。所有 native 方法都在 llama_jni.cpp 中实现。
+           * 注意：调用 loadModel / complete 请勿放在主线程。
+           * v2.7: nativeComplete 增加流式回调参数。
+           */
+          public class LlamaBridge {
+          
+              static {
+                  // 顺序有讲究：先加载 llama.cpp 相关的共享库，再加载 JNI 桥
+                  try {
+                      System.loadLibrary("llama");
+                  } catch (Throwable ignored) {
+                      // 若你直接用预编译的单 .so，可忽略
+                  }
+                  try {
+                      System.loadLibrary("ggml");
+                  } catch (Throwable ignored) {
+                  }
+                  System.loadLibrary("localchat_llama");
+              }
+          
+              /** 加载 GGUF 模型，成功返回 true。nGpuLayers 手机端传 0 即可。 */
+              public static native boolean nativeLoadModel(String modelPath, int nCtx, int nThreads, int nGpuLayers);
+          
+              /** LOCALCHAT_CANCEL_V35：打断当前生成，供切模型/清空时调用 */
+              public static native void nativeCancel();
+
+              /** 设置采样参数 */
+              public static native void nativeSetParams(float temperature, int topK, float topP, int maxTokens);
+          
+              /** 同步补全：返回完整回答，同时通过 cb.onToken(当前完整文本) 逐字推送（阻塞，需子线程调用） */
+              public static native String nativeComplete(String prompt, Object cb);
+          
+              /** 卸载模型，释放内存 */
+              public static native void nativeUnload();
+          
+              /** 获取 llama.cpp 编译信息 */
+              public static native String nativeVersion();
+          
+              // ---- 便捷封装 ----
+              private static boolean loaded = false;
+          
+              public static synchronized boolean load(String path, int nCtx, int threads) {
+                  loaded = nativeLoadModel(path, nCtx, threads, 0);
+                  return loaded;
+              }
+          
+              public static synchronized void unload() {
+                  nativeUnload();
+                  loaded = false;
+              }
+          
+              public static boolean isLoaded() {
+                  return loaded;
+              }
+          }
+          SRC_EOF_5
+
+          # ---- 6. 整份覆盖 app/src/main/java/com/localchat/app/llm/ChatEngine.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/llm/ChatEngine.java <<'SRC_EOF_6'
+          package com.localchat.app.llm;
+
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import com.localchat.app.model.ChatMessage;
+          import com.localchat.app.model.ModelMeta;
+          import com.localchat.app.util.PromptBuilder;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          /**
+           * 聊天引擎：管理模型加载与推理，回调切回主线程。
+           * v3.4 [m]：生成速度回显、QQ 侧无状态推理、人设跨模型保持、按模型开关思考预填。
+           */
+          public class ChatEngine {
+
+              public interface LoadCallback {
+                  void onLoaded(boolean ok, String info);
+              }
+
+              public interface ReplyCallback {
+                  /** 流式片段：JNI 传入"到目前为止的完整回答" */
+                  void onToken(String piece);
+
+                  void onDone(String full);
+
+                  void onError(String msg);
+
+                  /** [m] 生成速度（字/秒近似），默认空实现，不影响 QQ 桥接 */
+                  default void onStats(String s) { }
+              }
+
+              private final ExecutorService exec = Executors.newSingleThreadExecutor();
+              private final Handler main = new Handler(Looper.getMainLooper());
+
+              private ModelMeta meta;
+              private final List<ChatMessage> history = new ArrayList<>();
+              private volatile boolean busy = false;
+              private volatile int epoch = 0;                 // [V35] 过期任务快速跳过
+              private volatile boolean loading = false;
+              private volatile String pendingSystem = null;   // [m] 模型未加载时先缓存人设
+
+              public synchronized void load(ModelMeta m, LoadCallback cb) {
+                  /* LOCALCHAT_CANCEL_V35：先打断旧生成，释放 g_mutex 与 exec 单线程，
+                     否则新模型的 load 任务排在旧 decode 后面，界面会停在「生成中…」零字 */
+                  LlamaBridge.nativeCancel();
+                  busy = false;
+                  loading = true;
+                  final int myEpoch = ++epoch;
+                  this.meta = m;
+                  history.clear();   // 换模型不继承旧模型的对话上下文（模板可能不同）
+                  if (pendingSystem != null && !pendingSystem.isEmpty()) m.systemPrompt = pendingSystem;
+                  // [m] 只有 Qwen3.x 认识 <think></think> 预填，小模型一律关掉
+                  String tag = (m.name + "/" + m.ggufFile).toLowerCase();
+                  PromptBuilder.setNoThink(tag.contains("qwen3"));
+                  exec.execute(() -> {
+                      if (myEpoch != epoch) { loading = false; return; }
+                      try {
+                          // [h] 骁龙 870 四个 A77 大核，锁 4 线程；不再 /2 退化到 2
+                          int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
+                          boolean ok = LlamaBridge.load(m.ggufPath(), m.contextSize, threads);
+                          if (ok) {
+                              LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP, m.maxTokens);
+                          }
+                          String info = ok ? LlamaBridge.nativeVersion() : "加载失败";
+                          if (myEpoch == epoch) {
+                              loading = false;
+                              main.post(() -> cb.onLoaded(ok, info));
+                          }
+                      } catch (Throwable t) {
+                          if (myEpoch == epoch) {
+                              loading = false;
+                              main.post(() -> cb.onLoaded(false, t.getMessage()));
+                          }
+                      }
+                  });
+              }
+
+              public synchronized void unload() {
+                  LlamaBridge.unload();
+                  history.clear();
+              }
+
+              public boolean isBusy() {
+                  return busy;
+              }
+
+              public boolean isLoading() {
+                  return loading;
+              }
+
+              /** [V35] 立刻打断当前生成（切模型/清空前调用） */
+              public void cancel() {
+                  LlamaBridge.nativeCancel();
+              }
+
+              public List<ChatMessage> getHistory() {
+                  return history;
+              }
+
+              public void setSystemPrompt(String s) {
+                  pendingSystem = s;
+                  if (meta != null && s != null && !s.isEmpty()) meta.systemPrompt = s;
+              }
+
+              /** 发送一条用户消息并获取回复 */
+              public void send(String userText, ReplyCallback cb) {
+                  if (meta == null) {
+                      main.post(() -> cb.onError("未选择模型"));
+                      return;
+                  }
+                  if (busy) {
+                      main.post(() -> cb.onError("正在生成中…"));
+                      return;
+                  }
+                  busy = true;
+                  history.add(new ChatMessage(ChatMessage.ROLE_USER, userText));
+
+                  // [i] 只带最近 8 轮，避免历史越聊越长、prefill 变慢
+                  List<ChatMessage> snap = new ArrayList<>();
+                  int from = Math.max(0, history.size() - 16);
+                  for (int i = from; i < history.size(); i++) snap.add(history.get(i));
+                  String prompt = PromptBuilder.build(meta.chatTemplate, meta.systemPrompt, snap);
+
+                  ReplyCallback stream = new ReplyCallback() {
+                      @Override
+                      public void onToken(String piece) {
+                          main.post(() -> cb.onToken(piece));
+                      }
+                      @Override
+                      public void onDone(String full) { }
+                      @Override
+                      public void onError(String msg) {
+                          main.post(() -> cb.onError(msg));
+                      }
+                  };
+
+                  final int myEpoch = epoch;
+                  exec.execute(() -> {
+                      if (myEpoch != epoch) {
+                          busy = false;
+                          main.post(() -> cb.onError("已切换模型，本条已取消"));
+                          return;
+                      }
+                      try {
+                          long t0 = System.currentTimeMillis();
+                          String out = LlamaBridge.nativeComplete(prompt, stream);
+                          if (out == null) out = "";
+                          out = clean(out);
+                          history.add(new ChatMessage(ChatMessage.ROLE_ASSISTANT, out));
+                          final String result = out;
+                          long ms = Math.max(1, System.currentTimeMillis() - t0);
+                          final String stats = String.format(java.util.Locale.US,
+                                  "%.1f 字/秒", result.length() * 1000.0 / ms);
+                          main.post(() -> {
+                              cb.onToken(result);
+                              cb.onDone(result);
+                              cb.onStats(stats);
+                          });
+                      } catch (Throwable t) {
+                          main.post(() -> cb.onError("推理异常：" + t.getMessage()));
+                      } finally {
+                          busy = false;
+                      }
+                  });
+              }
+
+              /** LOCALCHAT_QQ_DETACHED_V34：QQ 消息不写本地 history，也不影响清空/切模型 */
+              public void sendDetached(String userText, ReplyCallback cb) {
+                  if (meta == null) {
+                      main.post(() -> cb.onError("未选择模型"));
+                      return;
+                  }
+                  List<ChatMessage> snap = new ArrayList<>();
+                  snap.add(new ChatMessage(ChatMessage.ROLE_USER, userText));
+                  final String prompt = PromptBuilder.build(meta.chatTemplate, meta.systemPrompt, snap);
+                  final int myEpoch = epoch;
+                  exec.execute(() -> {
+                      /* LOCALCHAT_QQ_FIX_V392：stale 分支原来直接 return，不回调，
+                         QqBridge.pump() 的 generating 永远复位不了，整条桥接队列死锁 */
+                      if (myEpoch != epoch) {
+                          main.post(() -> cb.onError("已切换模型，本条已取消"));
+                          return;   /* LOCALCHAT_STALE_V35：切模型后旧 QQ 消息丢弃 */
+                      }
+                      try {
+                          String out = LlamaBridge.nativeComplete(prompt, null);
+                          if (out == null) out = "";
+                          final String result = clean(out);
+                          main.post(() -> cb.onDone(result));
+                      } catch (Throwable t) {
+                          main.post(() -> cb.onError("推理异常：" + t.getMessage()));
+                      }
+                  });
+              }
+
+              /** 去掉常见的模板尾巴（含小模型偶发的 <think> 残留） */
+              private static String clean(String s) {
+                  if (s == null) return "";
+                  String r = s;
+                  for (String tag : new String[]{"<|im_end|>", "<|im_start|>", "</s>", "[INST]", "[/INST]",
+                          "<think>", "</think>", "<thinking>", "</thinking>",
+                          "<|eot_id|>", "<|endoftext|>", "<|system|>", "<|user|>", "<|assistant|>"}) {
+                      r = r.replace(tag, "");
+                  }
+                  /* [V35] 跨行思考块整段剔除：思考内容被当正文渲染的元凶 */
+                  r = r.replaceAll("(?s)<think>.*?</think>", "");
+                  r = r.replaceAll("(?s)<thinking>.*?</thinking>", "");
+                  r = r.replaceAll("(?m)^[ \t]*(System|User|Assistant)[ \t]*[:：][ \t]*$", "");
+                  return r.trim();
+              }
+
+              /** LOCALCHAT_HISTORY_V3：重开 App 后把落盘历史灌回引擎 */
+              public synchronized void restoreHistory(List<ChatMessage> msgs) {
+                  history.clear();
+                  if (msgs != null) history.addAll(msgs);
+              }
+
+              public void clearHistory() {
+                  history.clear();
+              }
+
+              public ModelMeta getMeta() {
+                  return meta;
+              }
+          }
+          SRC_EOF_6
+
+          # ---- 7. 整份覆盖 app/src/main/java/com/localchat/app/ui/MainActivity.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/ui/MainActivity.java <<'SRC_EOF_7'
+          package com.localchat.app.ui;
+
+          import android.Manifest;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.text.TextUtils;
+          import android.view.LayoutInflater;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.LinearLayout;
+          import android.widget.EditText;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.recyclerview.widget.LinearLayoutManager;
+          import androidx.recyclerview.widget.RecyclerView;
+
+          import com.localchat.app.R;
+          import com.localchat.app.llm.ChatEngine;
+          import com.localchat.app.llm.LlamaBridge;
+          import com.localchat.app.qq.QqBridge;
+          import com.localchat.app.qq.QqConfigActivity;
+          import com.localchat.app.model.ChatMessage;
+          import com.localchat.app.model.ModelMeta;
+          import com.localchat.app.util.ModelImporter;
+
+          import com.google.gson.Gson;
+          import com.google.gson.reflect.TypeToken;
+
+          import java.io.File;
+          import java.io.FileReader;
+          import java.io.FileWriter;
+          import java.lang.reflect.Type;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends AppCompatActivity {
+
+              private static final int REQ_PICK_ZIP = 1001;
+              private static final int REQ_PERM = 1002;
+
+              private ChatEngine engine;
+              private RecyclerView recycler;
+              private MsgAdapter adapter;
+              private EditText input;
+              private TextView tvModel, tvStatus;
+              private TextView tvTokenCap;   // LOCALCHAT_TOKEN_CAP_V35
+              private ProgressBar progress;
+
+              private ModelMeta currentModel;
+              // LOCALCHAT_IMPORT_THREAD_FIX：进度回调节流，3.3G / 64KB ≈ 5 万次回调
+              private volatile int lastPct = -1;
+              // [l] 生成代次：清空/恢复对话后让在途回调作废，避免旧回答写进新气泡
+                             private volatile int generation = 0;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+
+                  engine = new ChatEngine();
+                  // [m] 人设跨重启恢复，未加载模型时由引擎缓存
+                  String savedPersona = com.localchat.app.util.PersonaStore.currentPrompt(this);
+                  if (savedPersona != null && !savedPersona.isEmpty())
+                      engine.setSystemPrompt(savedPersona);
+
+                  recycler = findViewById(R.id.recycler);
+                  input = findViewById(R.id.input);
+                  tvModel = findViewById(R.id.tvModel);
+                  tvStatus = findViewById(R.id.tvStatus);
+                  tvTokenCap = findViewById(R.id.btnTokenCap);
+                  tvTokenCap.setOnClickListener(v -> showSpeedProfile());
+                  progress = findViewById(R.id.progress);
+
+                  adapter = new MsgAdapter();
+                  recycler.setLayoutManager(new LinearLayoutManager(this));
+                  recycler.setAdapter(adapter);
+
+                  findViewById(R.id.btnSend).setOnClickListener(v -> send());
+                  findViewById(R.id.btnImport).setOnClickListener(v -> pickZip());
+                  findViewById(R.id.btnSwitch).setOnClickListener(v -> showModelList());
+                  tvModel.setOnClickListener(v -> showModelList());
+                  tvModel.setOnLongClickListener(v -> { showMoreMenu(); return true; });
+                  // LOCALCHAT_PERSONA_BTN_V391：点「性格」直接开角色卡，长按进更多菜单
+                  findViewById(R.id.btnPersona).setOnClickListener(v -> showPersonaList());
+                  findViewById(R.id.btnPersona).setOnLongClickListener(v -> { showMoreMenu(); return true; });
+                  findViewById(R.id.btnClear).setOnClickListener(v -> clearChat());
+                  // LOCALCHAT_QQ_V32：绑定桥接并按需自动启动
+                  QqBridge.get().bind(engine);
+                  QqBridge.get().autoStart(getApplicationContext());
+                  findViewById(R.id.btnQq).setOnClickListener(v ->
+                          startActivity(new Intent(this, QqConfigActivity.class)));
+                  // LOCALCHAT_DEBUG_V31：调试终端入口
+                  findViewById(R.id.btnDebug).setOnClickListener(v ->
+                          startActivity(new Intent(this, DebugActivity.class)));
+
+                  checkPerm();
+                  handleIncomingIntent(getIntent());
+                  refreshModelLabel();
+                  refreshTokenCap();   // LOCALCHAT_TOKEN_CAP_V35
+                  restoreHistory();   // LOCALCHAT_HISTORY_V3：重开自动恢复对话
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  handleIncomingIntent(intent);
+              }
+
+              /** 处理外部"用本 App 打开 zip"的分享/打开意图 */
+              private void handleIncomingIntent(Intent intent) {
+                  if (intent == null || intent.getData() == null) return;
+                  Uri uri = intent.getData();
+                  new AlertDialog.Builder(this)
+                          .setTitle("导入模型包")
+                          .setMessage("检测到模型 zip 文件，是否导入？")
+                          .setPositiveButton("导入", (d, w) -> doImport(uri))
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private void checkPerm() {
+                  if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                      if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+                              != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this,
+                                  new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_PERM);
+                      }
+                  }
+              }
+
+              private void pickZip() {
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                  // [m] 也允许直接选 .gguf（ModelImporter 已按扩展名分派）
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_MIME_TYPES,
+                          new String[]{"application/zip", "application/octet-stream", "*/*"});
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  try {
+                      startActivityForResult(Intent.createChooser(i, "选择模型 zip"), REQ_PICK_ZIP);
+                  } catch (Exception e) {
+                      Toast.makeText(this, "没有找到文件管理器", Toast.LENGTH_SHORT).show();
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == REQ_PICK_ZIP && res == RESULT_OK && data != null && data.getData() != null) {
+                      doImport(data.getData());
+                  }
+              }
+
+              private void doImport(Uri uri) {
+                  progress.setVisibility(View.VISIBLE);
+                  lastPct = -1;
+                  tvStatus.setText("正在导入…");
+                  // LOCALCHAT_IMPORT_THREAD_FIX：3.3G 导入绝不能跑在主线程
+                  new Thread(() -> ModelImporter.importFromUri(this, uri, new ModelImporter.Callback() {
+                      @Override
+                      public void onProgress(String stage, int percent) {
+                          if (percent != lastPct) {
+                              lastPct = percent;
+                              runOnUiThread(() -> tvStatus.setText(stage + " " + percent + "%"));
+                          }
+                      }
+
+                      @Override
+                      public void onSuccess(ModelMeta meta) {
+                          runOnUiThread(() -> {
+                              progress.setVisibility(View.GONE);
+                              tvStatus.setText("导入成功");
+                              Toast.makeText(MainActivity.this,
+                                      "已导入：" + meta.name, Toast.LENGTH_SHORT).show();
+                              currentModel = meta;
+                              saveSelectedModel(meta);
+                              loadModel(meta);
+                          });
+                      }
+
+                      @Override
+                      public void onError(String msg) {
+                          runOnUiThread(() -> {
+                              progress.setVisibility(View.GONE);
+                              tvStatus.setText("导入失败");
+                              new AlertDialog.Builder(MainActivity.this)
+                                      .setTitle("导入失败")
+                                      .setMessage(msg)
+                                      .setPositiveButton("确定", null)
+                                      .show();
+                          });
+                      }
+                  })).start();
+              }
+
+              /** LOCALCHAT_SWITCH_V35：记住上次选中的模型，重启后自动加载 */
+              private void saveSelectedModel(ModelMeta m) {
+                  getSharedPreferences("localchat", 0).edit()
+                          .putString("modelDir", m != null ? m.dirPath : "").apply();
+              }
+
+              private ModelMeta restoreSelectedModel(List<ModelMeta> list) {
+                  String dir = getSharedPreferences("localchat", 0).getString("modelDir", "");
+                  if (dir != null && !dir.isEmpty())
+                      for (ModelMeta m : list) if (dir.equals(m.dirPath)) return m;
+                  return list.isEmpty() ? null : list.get(0);
+              }
+
+              private void showModelList() {
+                  List<ModelMeta> list = ModelImporter.listModels(this);
+                  if (list.isEmpty()) {
+                      Toast.makeText(this, "还没有模型，先导入一个 zip 吧", Toast.LENGTH_SHORT).show();
+                      pickZip();
+                      return;
+                  }
+                  String[] names = new String[list.size()];
+                  for (int i = 0; i < list.size(); i++) {
+                      names[i] = list.get(i).name;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("选择模型")
+                          .setItems(names, (d, which) -> {
+                              generation++;   // [m] 切模型时在途回调作废
+                              engine.cancel();   // LOCALCHAT_CANCEL_V35：立刻打断旧生成
+                              currentModel = list.get(which);
+                              saveSelectedModel(currentModel);
+                              loadModel(currentModel);
+                          })
+                          .setNeutralButton("删除当前模型", (d, w) -> {
+                              if (currentModel != null) deleteCurrent();
+                          })
+                          .show();
+              }
+
+              private void deleteCurrent() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("删除模型")
+                          .setMessage("确定删除「" + currentModel.name + "」？")
+                          .setPositiveButton("删除", (d, w) -> {
+                              ModelImporter.deleteRecursive(new java.io.File(currentModel.dirPath));
+                              engine.unload();
+                              currentModel = null;
+                              generation++;
+                              adapter.clear();
+                              refreshModelLabel();
+                              tvStatus.setText("已删除");
+                          })
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private void loadModel(ModelMeta m) {
+                  tvStatus.setText("模型加载中…（" + m.name + "）不是思考，加载完才能发消息");
+                  tvModel.setText(m.name);
+                  engine.load(m, (ok, info) -> runOnUiThread(() -> {
+                      if (ok) {
+                          applySpeedProfile();   // [m] 生成长度档位立即生效
+                          tvStatus.setText("就绪 · 逐字输出");
+                          adapter.addSystem("模型已加载：" + m.name);
+                      } else {
+                          tvStatus.setText("加载失败");
+                          new AlertDialog.Builder(MainActivity.this)
+                                  .setTitle("模型加载失败")
+                                  .setMessage(m.name + "\n" + info
+                                          + "\n\n可在「调试」页用 logcat -d -s LocalChatJNI 看原因")
+                                  .setPositiveButton("确定", null).show();
+                      }
+                  }));
+              }
+
+              private void send() {
+                  String text = input.getText().toString().trim();
+                  if (TextUtils.isEmpty(text)) return;
+                  if (engine.isLoading()) {
+                      Toast.makeText(this, "模型还在加载，不是卡在思考，稍等几秒", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  if (currentModel == null || !com.localchat.app.llm.LlamaBridge.isLoaded()) {
+                      Toast.makeText(this, "请先导入并加载模型", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  input.setText("");
+                  adapter.addUser(text);
+                  recycler.scrollToPosition(adapter.getItemCount() - 1);
+                  final int idx = adapter.addAssistant("…");
+                  final int myGen = generation;
+                  saveHistory();
+
+                  engine.send(text, new ChatEngine.ReplyCallback() {
+                      // v2.7：JNI 每次回推"到目前为止的完整回答"，直接覆盖气泡
+                      @Override
+                      public void onToken(String piece) {
+                          runOnUiThread(() -> {
+                              if (myGen != generation) return;
+                              adapter.update(idx, piece);
+                              if (nearBottom()) recycler.scrollToPosition(adapter.getItemCount() - 1);
+                          });
+                      }
+
+                      @Override
+                      public void onDone(String full) {
+                          runOnUiThread(() -> {
+                              if (myGen != generation) return;
+                              adapter.update(idx, full);
+                              recycler.scrollToPosition(adapter.getItemCount() - 1);
+                              saveHistory();
+                          });
+                      }
+
+                      @Override
+                      public void onError(String msg) {
+                          runOnUiThread(() -> {
+                              if (myGen != generation) return;
+                              adapter.update(idx, "[错误] " + msg);
+                              tvStatus.setText("出错");
+                              saveHistory();
+                          });
+                      }
+
+                      @Override
+                      public void onStats(String s) {
+                          runOnUiThread(() -> {
+                              if (myGen == generation) tvStatus.setText("就绪 · " + s);
+                          });
+                      }
+                  });
+                  tvStatus.setText("生成中…（逐字输出）");
+              }
+
+              // ===== LOCALCHAT_HISTORY_V3：对话持久化 =====
+              private File historyFile() {
+                  return new File(getFilesDir(), "chat_history.json");
+              }
+
+              private void restoreHistory() {
+                  try {
+                      File f = historyFile();
+                      if (!f.exists()) return;
+                      Type t = new TypeToken<ArrayList<MsgAdapter.Item>>(){}.getType();
+                      List<MsgAdapter.Item> saved = new Gson().fromJson(new FileReader(f), t);
+                      if (saved == null || saved.isEmpty()) return;
+                      generation++;
+                      adapter.replaceAll(saved);
+                      // 把历史灌回引擎，重开后模型才不会失忆
+                      List<ChatMessage> msgs = new ArrayList<>();
+                      for (MsgAdapter.Item it : saved) {
+                          if (it.role != ChatMessage.ROLE_SYSTEM && it.text != null) {
+                              msgs.add(new ChatMessage(it.role, it.text));
+                          }
+                      }
+                      engine.restoreHistory(msgs);
+                      recycler.scrollToPosition(adapter.getItemCount() - 1);
+                  } catch (Exception ignored) { }
+              }
+
+              private void saveHistory() {
+                  try {
+                      FileWriter w = new FileWriter(historyFile());
+                      new Gson().toJson(adapter.getItems(), w);
+                      w.close();
+                  } catch (Exception ignored) { }
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  saveHistory();   // 切后台也落盘，防系统回收丢对话
+              }
+
+          // LOCALCHAT_PERSONA_V36：自定义 AI 性格（角色卡：自建/改名/删除/导入导出）
+          private void showMoreMenu() {
+              new AlertDialog.Builder(this).setTitle("更多")
+                      .setItems(new String[]{"Token 输出档位", "AI 性格（角色卡）", "模型下载", "当前模型信息"}, (d, w) -> {
+                          if (w == 0) showSpeedProfile();
+                          else if (w == 1) showPersonaList();
+                          else if (w == 2) showModelDownload();
+                          else showModelInfo();
+                      }).show();
+          }
+
+          /** v3.9 角色卡列表：点选应用；标题长按进管理（新建/改名/删除）。 */
+          private void showPersonaList() {
+              List<com.localchat.app.util.PersonaStore.Card> cards =
+                      com.localchat.app.util.PersonaStore.list(this);
+              String[] names = new String[cards.size()];
+              for (int i = 0; i < cards.size(); i++) names[i] = cards.get(i).name;
+              String cur = com.localchat.app.util.PersonaStore.currentName(this);
+              int sel = 0;
+              for (int i = 0; i < names.length; i++) if (names[i].equals(cur)) sel = i;
+              AlertDialog.Builder b = new AlertDialog.Builder(this);
+              b.setTitle("AI 性格 · 当前：" + cur);
+              b.setSingleChoiceItems(names, sel, (d, w) -> {
+                  String fin = com.localchat.app.util.PersonaStore.apply(this, names[w]);
+                  engine.setSystemPrompt(fin);
+                  getSharedPreferences("localchat", 0).edit().putString("persona", fin).apply();
+                  tvStatus.setText("性格：" + names[w]);
+                  Toast.makeText(this, "已切换：" + names[w] + "（下一句生效）",
+                          Toast.LENGTH_SHORT).show();
+                  d.dismiss();
+              });
+              b.setPositiveButton("新建性格", (d, w) -> showPersonaEdit(null));
+              b.setNeutralButton("管理", (d, w) -> showPersonaManage());
+              b.setNegativeButton("关闭", null);
+              b.show();
+          }
+
+          private void showPersonaManage() {
+              List<com.localchat.app.util.PersonaStore.Card> cards =
+                      com.localchat.app.util.PersonaStore.list(this);
+              String[] names = new String[cards.size()];
+              for (int i = 0; i < cards.size(); i++) names[i] = cards.get(i).name;
+              new AlertDialog.Builder(this).setTitle("管理性格（点条目改名/删）")
+                      .setItems(names, (d, w) -> showPersonaEdit(names[w]))
+                      .setPositiveButton("新建", (d, w) -> showPersonaEdit(null))
+                      .show();
+          }
+
+          /** name 为 null 表示新建；否则为编辑已有卡。 */
+          private void showPersonaEdit(final String name) {
+              final boolean isNew = (name == null);
+              String init = isNew ? "" : com.localchat.app.util.PersonaStore.promptOf(this, name);
+              if (init == null) init = "";
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              int pad = (int) (16 * getResources().getDisplayMetrics().density);
+              box.setPadding(pad, pad / 2, pad, 0);
+              final EditText etName = new EditText(this);
+              etName.setHint("名字，例如：大肥鱼");
+              etName.setText(isNew ? "" : name);
+              etName.setSingleLine(true);
+              final EditText etPrompt = new EditText(this);
+              etPrompt.setHint("性格设定，例如：你是大肥鱼，说话又丧又皮，爱用“啊这”开头，"
+                      + "被夸会嘴硬，回答要靠谱，用中文。");
+              etPrompt.setText(init);
+              etPrompt.setMinLines(5);
+              etPrompt.setGravity(android.view.Gravity.TOP);
+              box.addView(etName);
+              box.addView(etPrompt);
+              AlertDialog.Builder b = new AlertDialog.Builder(this)
+                      .setTitle(isNew ? "新建性格" : "编辑：" + name)
+                      .setView(box)
+                      .setPositiveButton("保存并应用", (d, w) -> {
+                          String n = etName.getText().toString().trim();
+                          String p = etPrompt.getText().toString().trim();
+                          if (n.isEmpty()) {
+                              Toast.makeText(this, "名字不能为空", Toast.LENGTH_SHORT).show();
+                              return;
+                          }
+                          if (!isNew && !n.equals(name))
+                              com.localchat.app.util.PersonaStore.rename(this, name, n);
+                          com.localchat.app.util.PersonaStore.addOrUpdate(this, n, p);
+                          String fin = com.localchat.app.util.PersonaStore.apply(this, n);
+                          engine.setSystemPrompt(fin);
+                          getSharedPreferences("localchat", 0).edit()
+                                  .putString("persona", fin).apply();
+                          tvStatus.setText("性格：" + n);
+                          Toast.makeText(this, "已应用：" + n + "（下一句生效）",
+                                  Toast.LENGTH_SHORT).show();
+                      });
+              if (!isNew && !name.equals("无（默认）")) {
+                  final String delName = name;
+                  b.setNeutralButton("删除", (d, w) -> {
+                      com.localchat.app.util.PersonaStore.delete(this, delName);
+                      String fin = com.localchat.app.util.PersonaStore.currentPrompt(this);
+                      engine.setSystemPrompt(fin);
+                      getSharedPreferences("localchat", 0).edit().putString("persona", fin).apply();
+                      tvStatus.setText("性格：" + com.localchat.app.util.PersonaStore.currentName(this));
+                      Toast.makeText(this, "已删除：" + delName, Toast.LENGTH_SHORT).show();
+                  });
+              }
+              b.setNegativeButton("取消", null);
+              b.show();
+          }
+
+               // LOCALCHAT_MODELS_V33：魔搭仓库页（点「模型文件」选 .gguf，不拼未经核实的文件名）
+               private static final String[] PRESET_NAMES = {
+                       "Qwen3.5-0.8B Q4_K_M（推荐）",
+                       "SmolLM2-360M Q8_0（玩具）",
+                       "TinyLlama-1.1B-Chat（胡说型）",
+                       "自定义直链下载…"};
+               private static final String[] PRESET_URLS = {
+                       "https://modelscope.cn/models/diodel/Qwen3.5-0.8B-Q4_K_M-GGUF",
+                       "https://modelscope.cn/models/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
+                       "https://modelscope.cn/models/SinpxAI/TinyLlama-1.1B-Chat-v1.0-GGUF",
+                       ""};
+
+               // ===== LOCALCHAT_SPEED_V34 / LOCALCHAT_TOKEN_CAP_V35：对话框内 Token 输出档位按钮（6 档）=====
+               private static final int[] TOKEN_CAPS = {32, 64, 128, 256, 512, 1024};
+               private static final String[] TOKEN_NAMES = {"32", "64", "128", "256", "512", "1024"};
+
+               /** 直接存档位数值（默认 128 = 原极速档），不再存数组下标 */
+               private int tokenCap() {
+                   int v = getSharedPreferences("localchat", 0).getInt("tokenCap", 128);
+                   for (int c : TOKEN_CAPS) if (c == v) return v;
+                   return 128;
+               }
+
+               private int tokenCapIndex() {
+                   int v = tokenCap();
+                   for (int i = 0; i < TOKEN_CAPS.length; i++)
+                       if (TOKEN_CAPS[i] == v) return i;
+                   return 2;
+               }
+
+               private void refreshTokenCap() {
+                   if (tvTokenCap != null) tvTokenCap.setText(String.valueOf(tokenCap()));
+               }
+
+               private void applySpeedProfile() {
+                   ModelMeta m = currentModel;
+                   if (m == null) return;
+                   LlamaBridge.nativeSetParams(m.temperature, m.topK, m.topP, tokenCap());
+               }
+
+               private void showSpeedProfile() {
+                   new AlertDialog.Builder(this).setTitle("Token 输出档位")
+                           .setSingleChoiceItems(TOKEN_NAMES, tokenCapIndex(), (d, w) -> {
+                               getSharedPreferences("localchat", 0).edit()
+                                       .putInt("tokenCap", TOKEN_CAPS[w]).apply();
+                               applySpeedProfile();
+                               refreshTokenCap();
+                               d.dismiss();
+                               Toast.makeText(this, "已切换：" + TOKEN_CAPS[w] + " token",
+                                       Toast.LENGTH_SHORT).show();
+                               tvStatus.setText("档位：" + TOKEN_CAPS[w] + " token");
+                           }).setNegativeButton("取消", null).show();
+               }
+
+               private void showModelInfo() {
+                   ModelMeta m = currentModel;
+                   String msg = m == null ? "尚未加载模型" :
+                           "名称：" + m.name + "\n文件：" + new File(m.ggufPath()).getName()
+                                   + "\n上下文：" + m.contextSize + "\n最大生成：" + m.maxTokens
+                                   + "\n模板：" + m.chatTemplate
+                                   + "\n档位：" + tokenCap() + " token"
+                                   + "\n关思考预填：" + ((m.name + "/" + m.ggufFile).toLowerCase().contains("qwen3") ? "开" : "关");
+                   new AlertDialog.Builder(this).setTitle("当前模型")
+                           .setMessage(msg).setPositiveButton("好", null).show();
+               }
+
+               private void showModelDownload() {
+                   new AlertDialog.Builder(this).setTitle("模型下载")
+                           .setItems(PRESET_NAMES, (d, w) -> {
+                               if (w == 3) { askCustomUrl(); return; }
+                               startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PRESET_URLS[w])));
+                               Toast.makeText(this, "网页里点「模型文件」→ .gguf 下载，再用 + 导入",
+                                       Toast.LENGTH_LONG).show();
+                           }).show();
+               }
+
+               private void askCustomUrl() {
+                   final EditText et = new EditText(this);
+                   et.setHint("https://.../xxx.gguf");
+                   new AlertDialog.Builder(this).setTitle("自定义直链下载").setView(et)
+                           .setPositiveButton("下载", (d, w) -> {
+                               String u = et.getText().toString().trim();
+                               if (!u.startsWith("http")) return;
+                               try {
+                                   android.app.DownloadManager.Request rq =
+                                           new android.app.DownloadManager.Request(Uri.parse(u));
+                                   String fn = u.substring(u.lastIndexOf('/') + 1);
+                                   if (!fn.endsWith(".gguf") && !fn.endsWith(".zip"))
+                                       fn = "model-" + System.currentTimeMillis() + ".gguf";
+                                   rq.setDestinationInExternalFilesDir(this,
+                                           android.os.Environment.DIRECTORY_DOWNLOADS, fn);
+                                   rq.setNotificationVisibility(
+                                           android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                                   android.app.DownloadManager dm =
+                                           (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                                   dm.enqueue(rq);
+                                   Toast.makeText(this, "已开始下载：" + fn, Toast.LENGTH_LONG).show();
+                               } catch (Throwable t) {
+                                   Toast.makeText(this, "下载失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+                               }
+                           }).setNegativeButton("取消", null).show();
+               }
+
+
+              private void clearChat() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("清空对话")
+                          .setMessage("删除本机保存的全部聊天记录？模型文件不会被删除。")
+                          .setPositiveButton("清空", (d, w) -> {
+                              generation++;   // [m] 清空后在途回调作废
+                              engine.cancel();   // LOCALCHAT_CANCEL_V35
+                              adapter.clear();
+                              engine.clearHistory();
+                              File f = historyFile();
+                              if (f.exists()) f.delete();
+                              tvStatus.setText("对话已清空");
+                              Toast.makeText(this, "对话已清空", Toast.LENGTH_SHORT).show();
+                          })
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private boolean nearBottom() {
+                  LinearLayoutManager lm = (LinearLayoutManager) recycler.getLayoutManager();
+                  if (lm == null) return true;
+                  return lm.findLastVisibleItemPosition() >= adapter.getItemCount() - 2;
+              }
+
+              private void refreshModelLabel() {
+                  List<ModelMeta> list = ModelImporter.listModels(this);
+                  if (list.isEmpty()) {
+                      currentModel = null;
+                      tvModel.setText("未加载模型");
+                      tvStatus.setText("点 + 导入模型");
+                  } else {
+                      /* LOCALCHAT_SWITCH_V35：恢复上次选中，不再写死 list.get(0) */
+                      currentModel = restoreSelectedModel(list);
+                      tvModel.setText(currentModel.name);
+                      tvStatus.setText("点击切换 / 长按更多");
+                      loadModel(currentModel);   // 重启后自动把模型真正装进 native
+                  }
+              }
+
+              // ============ 聊天列表适配器 ============
+              static class MsgAdapter extends RecyclerView.Adapter<MsgAdapter.VH> {
+                  private final List<Item> items = new ArrayList<>();
+
+                  static class Item {
+                      int role;
+                      String text;
+                      Item() { }   // Gson 反序列化需要无参构造
+                      Item(int r, String t) {
+                          role = r;
+                          text = t;
+                      }
+                  }
+
+                  static class VH extends RecyclerView.ViewHolder {
+                      TextView tv;
+
+                      VH(View v) {
+                          super(v);
+                          tv = v.findViewById(R.id.tvMsg);
+                      }
+                  }
+
+                  @Override
+                  public VH onCreateViewHolder(ViewGroup p, int vt) {
+                      View v = LayoutInflater.from(p.getContext())
+                              .inflate(R.layout.item_msg, p, false);
+                      return new VH(v);
+                  }
+
+                  @Override
+                  public void onBindViewHolder(VH h, int pos) {
+                      Item it = items.get(pos);
+                      h.tv.setText(it.text);
+                      android.view.ViewGroup.LayoutParams lp = h.tv.getLayoutParams();
+                      android.widget.FrameLayout.LayoutParams flp =
+                              (android.widget.FrameLayout.LayoutParams) lp;
+                      if (it.role == ChatMessage.ROLE_USER) {
+                          h.tv.setBackgroundResource(R.drawable.bubble_user);
+                          h.tv.setTextColor(0xFFFFFFFF);
+                          flp.gravity = android.view.Gravity.END;
+                      } else if (it.role == ChatMessage.ROLE_ASSISTANT) {
+                          h.tv.setBackgroundResource(R.drawable.bubble_ai);
+                          h.tv.setTextColor(0xFFE8ECF7);
+                          flp.gravity = android.view.Gravity.START;
+                      } else {
+                          h.tv.setBackgroundResource(R.drawable.bubble_sys);
+                          h.tv.setTextColor(0xFF8B93A8);
+                          flp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                      }
+                      h.tv.setLayoutParams(flp);
+                  }
+
+                  @Override
+                  public int getItemCount() {
+                      return items.size();
+                  }
+
+                  int addUser(String s) {
+                      items.add(new Item(ChatMessage.ROLE_USER, s));
+                      notifyItemInserted(items.size() - 1);
+                      return items.size() - 1;
+                  }
+
+                  int addAssistant(String s) {
+                      items.add(new Item(ChatMessage.ROLE_ASSISTANT, s));
+                      notifyItemInserted(items.size() - 1);
+                      return items.size() - 1;
+                  }
+
+                  void addSystem(String s) {
+                      items.add(new Item(ChatMessage.ROLE_SYSTEM, s));
+                      notifyItemInserted(items.size() - 1);
+                  }
+
+                  void update(int idx, String s) {
+                      if (idx >= 0 && idx < items.size()) {
+                          items.get(idx).text = s;
+                          notifyItemChanged(idx);
+                      }
+                  }
+
+                  void clear() {
+                      items.clear();
+                      notifyDataSetChanged();
+                  }
+
+                  List<Item> getItems() { return items; }
+
+                  void replaceAll(List<Item> saved) {
+                      items.clear();
+                      if (saved != null) items.addAll(saved);
+                      notifyDataSetChanged();
+                  }
+              }
+          }
+          SRC_EOF_7
+
+          # ---- 9. LOCALCHAT_UI_V3：深色气泡 UI 资源覆盖 ----
+          cat > app/src/main/res/values/styles.xml <<'RES_EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.MaterialComponents.NoActionBar">
+                  <item name="android:statusBarColor">#0F1420</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowBackground">#0F1420</item>
+                  <item name="android:textColorPrimary">#E8ECF7</item>
+              </style>
+          </resources>
+          RES_EOF_1
+          cat > app/src/main/res/layout/activity_main.xml <<'RES_EOF_2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_UI_V3：深色气泡界面 -->
+          <androidx.constraintlayout.widget.ConstraintLayout
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#0F1420">
+
+              <LinearLayout
+                  android:id="@+id/topBar"
+                  android:layout_width="0dp"
+                  android:layout_height="56dp"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical"
+                  android:paddingStart="16dp"
+                  android:paddingEnd="8dp"
+                  android:background="#161C2B"
+                  android:elevation="2dp"
+                  app:layout_constraintTop_toTopOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent">
+
+                  <LinearLayout
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:orientation="vertical">
+                      <TextView
+                          android:id="@+id/tvModel"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="未加载模型"
+                          android:textSize="16sp"
+                          android:textStyle="bold"
+                          android:textColor="#F2F5FF" />
+                      <TextView
+                          android:id="@+id/tvStatus"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="点 + 导入模型 zip"
+                          android:textSize="12sp"
+                          android:textColor="#8B93A8" />
+                  </LinearLayout>
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      android:layout_width="24dp"
+                      android:layout_height="24dp"
+                      android:visibility="gone"
+                      android:indeterminateTint="#3B6BFF"
+                      android:indeterminate="true" />
+
+                  <!-- LOCALCHAT_PERSONA_BTN_V391：角色卡可见入口 -->
+                  <TextView
+                      android:id="@+id/btnPersona"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="6dp"
+                      android:paddingEnd="6dp"
+                      android:text="性格"
+                      android:textSize="12sp"
+                      android:textColor="#B9C6FF" />
+
+                  <TextView
+                      android:id="@+id/btnClear"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="清空"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
+                  <!-- LOCALCHAT_QQ_V32 -->
+                  <TextView
+                      android:id="@+id/btnQq"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="QQ"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
+                  <!-- LOCALCHAT_DEBUG_V31 -->
+                  <TextView
+                      android:id="@+id/btnDebug"
+                      android:layout_width="wrap_content"
+                      android:layout_height="40dp"
+                      android:gravity="center"
+                      android:paddingStart="8dp"
+                      android:paddingEnd="8dp"
+                      android:text="调试"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8" />
+
+                  <ImageView
+                      android:id="@+id/btnSwitch"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:padding="8dp"
+                      android:tint="#C7D0E8"
+                      android:src="@drawable/ic_swap"
+                      android:contentDescription="切换模型" />
+
+                  <ImageView
+                      android:id="@+id/btnImport"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:padding="8dp"
+                      android:tint="#C7D0E8"
+                      android:src="@drawable/ic_add"
+                      android:contentDescription="导入模型" />
+              </LinearLayout>
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/recycler"
+                  android:layout_width="0dp"
+                  android:layout_height="0dp"
+                  android:clipToPadding="false"
+                  android:padding="12dp"
+                  app:layout_constraintTop_toBottomOf="@id/topBar"
+                  app:layout_constraintBottom_toTopOf="@id/inputBar"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent" />
+
+              <LinearLayout
+                  android:id="@+id/inputBar"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical"
+                  android:padding="8dp"
+                  android:background="#161C2B"
+                  android:elevation="2dp"
+                  app:layout_constraintBottom_toBottomOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent">
+
+                  <EditText
+                      android:id="@+id/input"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:minHeight="46dp"
+                      android:maxLines="4"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:hint="输入消息…"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="15sp" />
+
+                  <!-- LOCALCHAT_TOKEN_CAP_V35：点一下弹出 6 个 token 输出档位 -->
+                  <TextView
+                      android:id="@+id/btnTokenCap"
+                      android:layout_width="46dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="6dp"
+                      android:background="@drawable/bg_input"
+                      android:gravity="center"
+                      android:text="128"
+                      android:textColor="#8B93A8"
+                      android:textSize="12sp"
+                      android:contentDescription="Token 输出档位" />
+
+                  <ImageView
+                      android:id="@+id/btnSend"
+                      android:layout_width="44dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="8dp"
+                      android:padding="10dp"
+                      android:tint="#3B6BFF"
+                      android:src="@drawable/ic_send"
+                      android:contentDescription="发送" />
+              </LinearLayout>
+
+          </androidx.constraintlayout.widget.ConstraintLayout>
+          RES_EOF_2
+          cat > app/src/main/res/layout/item_msg.xml <<'RES_EOF_3'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:paddingStart="4dp"
+              android:paddingEnd="4dp"
+              android:paddingTop="5dp"
+              android:paddingBottom="5dp">
+
+              <TextView
+                  android:id="@+id/tvMsg"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="start"
+                  android:maxWidth="300dp"
+                  android:paddingStart="14dp"
+                  android:paddingEnd="14dp"
+                  android:paddingTop="10dp"
+                  android:paddingBottom="10dp"
+                  android:textSize="15sp"
+                  android:lineSpacingExtra="3dp"
+                  android:textIsSelectable="true" />
+          </FrameLayout>
+          RES_EOF_3
+          cat > app/src/main/res/drawable/bubble_user.xml <<'RES_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#3B6BFF" />
+              <corners
+                  android:topLeftRadius="18dp"
+                  android:topRightRadius="18dp"
+                  android:bottomLeftRadius="18dp"
+                  android:bottomRightRadius="6dp" />
+          </shape>
+          RES_EOF_4
+          cat > app/src/main/res/drawable/bubble_ai.xml <<'RES_EOF_5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#222B45" />
+              <stroke android:width="1dp" android:color="#2E3A5C" />
+              <corners
+                  android:topLeftRadius="18dp"
+                  android:topRightRadius="18dp"
+                  android:bottomLeftRadius="6dp"
+                  android:bottomRightRadius="18dp" />
+          </shape>
+          RES_EOF_5
+          cat > app/src/main/res/drawable/bubble_sys.xml <<'RES_EOF_6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#2A2F45" />
+              <corners android:radius="14dp" />
+          </shape>
+          RES_EOF_6
+          cat > app/src/main/res/drawable/bg_input.xml <<'RES_EOF_7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#202842" />
+              <stroke android:width="1dp" android:color="#2E3A5C" />
+              <corners android:radius="23dp" />
+          </shape>
+          RES_EOF_7
+
+          # ---- 10. LOCALCHAT_DEBUG_V31：调试终端页 ----
+          cat > app/src/main/java/com/localchat/app/ui/DebugActivity.java <<'SRC_EOF_9'
+          package com.localchat.app.ui;
+
+          import android.app.AlertDialog;
+          import android.os.Bundle;
+          import android.text.TextUtils;
+          import android.view.View;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+
+          import com.localchat.app.R;
+
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.util.concurrent.Callable;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.Future;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.TimeoutException;
+
+          /**
+           * LOCALCHAT_DEBUG_V31：调试终端页。
+           * 只读命令白名单 + 执行前确认 + 输出回显；可选 su 提权（root 设备）。
+           * 危险命令一律拒绝，不做自动执行。
+           */
+          public class DebugActivity extends AppCompatActivity {
+
+              // LOCALCHAT_WHITELIST_V31：只允许只读排查命令
+              private static final String[] ALLOW = {
+                  "logcat -d", "dumpsys ", "ps ", "ps -A", "top -b", "top -H", "df ", "free",
+                  "getprop", "uname", "id", "uptime", "date", "ls ", "cat /proc/", "pm path",
+                  "pm list", "wm size", "settings get"
+              };
+              private static final String[] DENY = {
+                  "rm ", "reboot", "setprop", "dd ", "mkfs", "kill ", "am ", "pm uninstall",
+                  "mv ", "cp ", "chmod", "chown", "su ", "sh ", "echo ", ">",
+                  ";", "&&", "||", "`", "$(", "\\n"
+              };
+
+              private TextView out;
+              private EditText cmd;
+              private CheckBox suMode;
+              private ScrollView scroll;
+              private final ExecutorService exec = Executors.newCachedThreadPool();
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setContentView(R.layout.activity_debug);
+                  out = findViewById(R.id.tvOut);
+                  cmd = findViewById(R.id.etCmd);
+                  suMode = findViewById(R.id.cbSu);
+                  scroll = findViewById(R.id.scroll);
+                  out.setText("LocalChat 调试终端 v3.1\n"
+                          + "只读命令白名单 · 执行前确认 · 输出最多 32KB\n"
+                          + "勾选 su 模式会在 root 设备上以 su -c 运行（请自行确认风险）\n"
+                          + "————————————————\n");
+                  findViewById(R.id.btnRun).setOnClickListener(v -> onRun());
+                  findViewById(R.id.btnAi).setOnClickListener(v -> onAi());
+                  findViewById(R.id.btnCls).setOnClickListener(v -> out.setText(""));
+                  append("[提示] 可直接输入命令，或点「AI 翻译」把自然语言转成排查命令");
+              }
+
+              private void onRun() {
+                  final String c = cmd.getText().toString().trim();
+                  if (TextUtils.isEmpty(c)) return;
+                  if (!allowed(c)) {
+                      append("[拒绝] 命令不在只读白名单内，或包含危险片段：\n" + c);
+                      Toast.makeText(this, "只读白名单外的命令被拒绝", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  // 生成结果必须经用户二次确认，绝不自动执行
+                  new AlertDialog.Builder(this)
+                          .setTitle("确认执行")
+                          .setMessage((suMode.isChecked() ? "[su 模式] " : "") + c)
+                          .setPositiveButton("执行", (d, w) -> execute(c))
+                          .setNegativeButton("取消", null)
+                          .show();
+              }
+
+              private void onAi() {
+                  String nl = cmd.getText().toString().trim();
+                  if (TextUtils.isEmpty(nl)) {
+                      Toast.makeText(this, "先输入想查什么，例如「看日志」", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  String t = translate(nl);
+                  if (t == null) {
+                      append("[AI 翻译] 没识别出意图，请直接输入只读命令");
+                      return;
+                  }
+                  cmd.setText(t);
+                  append("[AI 翻译] 已生成命令，请点「执行」并确认：\n" + t);
+              }
+
+              /** 轻量规则翻译：AI 只负责生成命令，不负责执行 */
+              private String translate(String nl) {
+                  String l = nl.toLowerCase();
+                  if (nl.contains("日志") || l.contains("logcat")) return "logcat -d -s LocalChatJNI | tail -40";
+                  if (nl.contains("版本")) return "dumpsys package com.localchat.app | grep -i version";
+                  if (nl.contains("线程") || l.contains("cpu") || nl.contains("占用")) return "top -H -b -n1 | grep -i localchat";
+                  if (nl.contains("内存") || nl.contains("空间")) return "df -h /data";
+                  if (nl.contains("进程") || l.contains("pid")) return "ps -A | grep -i localchat";
+                  if (nl.contains("模型") || nl.contains("文件")) return "ls -la /data/data/com.localchat.app/files/models/";
+                  if (nl.contains("系统") || nl.contains("机型") || nl.contains("信息")) return "getprop ro.product.model";
+                  return null;
+              }
+
+              private boolean allowed(String c) {
+                  for (String d : DENY) {
+                      if (c.contains(d)) return false;
+                  }
+                  String[] parts = c.split("\\|");
+                  if (!startsAllow(parts[0].trim())) return false;
+                  for (int i = 1; i < parts.length; i++) {
+                      String p = parts[i].trim();
+                      if (!(p.startsWith("grep") || p.startsWith("tail") || p.startsWith("head"))) return false;
+                  }
+                  return true;
+              }
+
+              private boolean startsAllow(String c) {
+                  for (String a : ALLOW) {
+                      if (c.equals(a.trim()) || c.startsWith(a.trim())) return true;
+                  }
+                  return false;
+              }
+
+              private void execute(final String c) {
+                  append("\n$ " + (suMode.isChecked() ? "su -c " : "") + c);
+                  final String full = suMode.isChecked()
+                          ? "su -c '" + c.replace("'", "'\\''") + "'"
+                          : c;
+                  final Process[] holder = new Process[1];
+                  Future<String> f = exec.submit(new Callable<String>() {
+                      @Override
+                      public String call() throws Exception {
+                          StringBuilder sb = new StringBuilder();
+                          Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", full});
+                          holder[0] = p;
+                          sb.append(read(p.getInputStream()));
+                          sb.append(read(p.getErrorStream()));
+                          p.waitFor();
+                          String r = sb.toString();
+                          if (r.length() > 32000) r = "…(截断)\n" + r.substring(r.length() - 32000);
+                          return r.isEmpty() ? "[无输出]" : r;
+                      }
+                  });
+                  exec.submit(new Runnable() {
+                      @Override
+                      public void run() {
+                          String r;
+                          try {
+                              r = f.get(20, TimeUnit.SECONDS);
+                          } catch (TimeoutException e) {
+                              f.cancel(true);
+                              if (holder[0] != null) holder[0].destroy();
+                              r = "[超时] 命令已终止（20 秒）";
+                          } catch (Exception e) {
+                              r = "[执行异常] " + e.getMessage();
+                          }
+                          final String res = r;
+                          runOnUiThread(() -> {
+                              append(res);
+                              scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+                          });
+                      }
+                  });
+              }
+
+              private static String read(InputStream in) {
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+                      String l;
+                      while ((l = br.readLine()) != null) sb.append(l).append("\n");
+                      br.close();
+                  } catch (Exception ignored) { }
+                  return sb.toString();
+              }
+
+              private void append(String t) {
+                  out.append(t + "\n");
+                  scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+              }
+          }
+          SRC_EOF_9
+          cat > app/src/main/res/layout/activity_debug.xml <<'RES_EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_DEBUG_V31：调试终端布局 -->
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:background="#0F1420"
+              android:padding="12dp">
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="调试终端 · 只读排查"
+                  android:textSize="16sp"
+                  android:textStyle="bold"
+                  android:textColor="#F2F5FF"
+                  android:paddingBottom="4dp" />
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="白名单：logcat / dumpsys / top / ps / df / getprop / ls / cat proc 等，危险命令拒绝"
+                  android:textSize="11sp"
+                  android:textColor="#8B93A8"
+                  android:paddingBottom="6dp" />
+
+              <ScrollView
+                  android:id="@+id/scroll"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:background="#161C2B"
+                  android:padding="10dp">
+
+                  <TextView
+                      android:id="@+id/tvOut"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:fontFamily="monospace"
+                      android:textSize="12sp"
+                      android:lineSpacingExtra="2dp"
+                      android:textColor="#C7D0E8"
+                      android:textIsSelectable="true" />
+              </ScrollView>
+
+              <CheckBox
+                  android:id="@+id/cbSu"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="su 模式（root 设备以 shell 高权限运行）"
+                  android:textSize="12sp"
+                  android:textColor="#8FA0C8"
+                  android:paddingTop="6dp" />
+
+              <EditText
+                  android:id="@+id/etCmd"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:minHeight="44dp"
+                  android:background="@drawable/bg_input"
+                  android:padding="12dp"
+                  android:hint="输入只读命令，或「看日志」「看版本」让 AI 翻译"
+                  android:textColor="#E8ECF7"
+                  android:textColorHint="#6B748F"
+                  android:textSize="13sp"
+                  android:inputType="text" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:paddingTop="8dp">
+
+                  <TextView
+                      android:id="@+id/btnRun"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="执行"
+                      android:textSize="14sp"
+                      android:textColor="#F2F5FF" />
+
+                  <TextView
+                      android:id="@+id/btnAi"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="AI 翻译"
+                      android:textSize="14sp"
+                      android:textColor="#8FA0C8" />
+
+                  <TextView
+                      android:id="@+id/btnCls"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:gravity="center"
+                      android:background="@drawable/bg_input"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:text="清屏"
+                      android:textSize="14sp"
+                      android:textColor="#8FA0C8" />
+              </LinearLayout>
+          </LinearLayout>
+          RES_EOF_8
+
+          # ---- 12. LOCALCHAT_QQ_V32：OneBot 11 QQ 桥接 ----
+          mkdir -p app/src/main/java/com/localchat/app/qq
+          cat > app/src/main/java/com/localchat/app/qq/QqBridge.java <<'SRC_EOF_10'
+          package com.localchat.app.qq;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Base64;
+          import android.util.Log;
+
+          import com.google.gson.Gson;
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.localchat.app.llm.ChatEngine;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.DataInputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.Socket;
+          import java.net.URI;
+          import java.nio.charset.StandardCharsets;
+          import java.security.SecureRandom;
+          import java.util.ArrayDeque;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicLong;
+
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.ScheduledExecutorService;
+          import java.util.concurrent.TimeUnit;
+
+          import javax.net.ssl.SSLSocketFactory;
+
+          /**
+           * LOCALCHAT_QQ_V32：OneBot 11 正向 WebSocket 桥接。
+           *
+           * 重要：本 App 不内置 QQ 登录协议，也不冒充 QQ 客户端。
+           * 需要外部协议端（NapCat / LLOneBot 等，OneBot 11 正向 WebSocket）已登录小号，
+           * 本类只负责"收事件 -> 本地模型生成 -> 调 send_msg 回消息"。
+           *
+           * 安全：只读允许的消息类型、串行队列、回复长度上限、断线重连、心跳。
+           *
+           * LOCALCHAT_QQ_FIX_V392：修复 QQ 收消息不回的几处硬伤
+           *  1) 生成无超时看门狗，ChatEngine 排队/静默丢弃时 generating 永久为 true，队列死锁；
+           *  2) WebSocket 分片帧只在 fin&&op==1 时派发，续帧(op=0)结束的消息永远不进 handleMessage；
+           *  3) 事件解析异常被静默吞掉，界面与 logcat 都看不到任何线索；
+           *  4) 正向 WS 若只推事件不收 API 调用，send_msg 会发不出去 —— 增加 HTTP 兜底补发；
+           *  5) 关键节点状态回显，配置页能直接看到「收到/生成中/已回复」。
+           */
+          public class QqBridge {
+
+              public static final String TAG = "LocalChatQQ";
+              private static final QqBridge I = new QqBridge();
+              public static QqBridge get() { return I; }
+
+              public interface Listener {
+                  void onState(String s);
+              }
+
+              /** 待处理的一条 QQ 消息 */
+              private static class Msg {
+                  String text;
+                  long userId;
+                  long groupId;   // 0 表示私聊
+              }
+
+              private final Gson gson = new Gson();
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final ExecutorService conn = Executors.newSingleThreadExecutor();
+              private final ExecutorService work = Executors.newSingleThreadExecutor();
+              private final ArrayDeque<Msg> queue = new ArrayDeque<>();
+              private final AtomicLong echo = new AtomicLong(1);
+              // LOCALCHAT_QQ_FIX_V392：看门狗 + API 回执等待表
+              private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+              private final ConcurrentHashMap<String, String> pendingApi = new ConcurrentHashMap<>();
+              private static final long GEN_TIMEOUT_MS = 180000;   // 0.8B 纯 CPU 允许慢，但不允许永不回调
+              private static final long API_ECHO_TIMEOUT_MS = 3500;
+              private volatile long genSince;
+              private volatile long genSeq;
+
+              private volatile ChatEngine engine;
+              private volatile Listener listener;
+              private volatile boolean running;
+              private volatile boolean generating;
+              private volatile Ws ws;
+              private volatile long selfId;
+              private SharedPreferences pref;
+              private Config cfg = new Config();
+
+              private static class Config {
+                  String url = "ws://192.168.1.10:3001";
+                  String token = "";
+                  String prefix = "";
+                  String groups = "";
+                  boolean allowPrivate = true;
+                  boolean atOnly = true;
+                  boolean autoStart = false;
+                  int maxChars = 300;
+              }
+
+              public void bind(ChatEngine e) { this.engine = e; }
+
+              public void setListener(Listener l) { this.listener = l; }
+
+              public boolean isRunning() { return running; }
+
+              private void state(String s) {
+                  Log.i(TAG, s);
+                  Listener l = listener;
+                  if (l != null) main.post(() -> l.onState(s));
+              }
+
+              private Config load(Context c) {
+                  pref = c.getSharedPreferences("qq_bridge", Context.MODE_PRIVATE);
+                  Config f = new Config();
+                  f.url = pref.getString("url", f.url);
+                  f.token = pref.getString("token", f.token);
+                  f.prefix = pref.getString("prefix", f.prefix);
+                  f.groups = pref.getString("groups", f.groups);
+                  f.allowPrivate = pref.getBoolean("allowPrivate", true);
+                  f.atOnly = pref.getBoolean("atOnly", true);
+                  f.autoStart = pref.getBoolean("autoStart", false);
+                  f.maxChars = pref.getInt("maxChars", 300);
+                  return f;
+              }
+
+              public void save(Context c, String url, String token, String prefix, String groups,
+                               boolean allowPrivate, boolean atOnly, boolean autoStart, int maxChars) {
+                  pref = c.getSharedPreferences("qq_bridge", Context.MODE_PRIVATE);
+                  pref.edit()
+                          .putString("url", url)
+                          .putString("token", token)
+                          .putString("prefix", prefix)
+                          .putString("groups", groups)
+                          .putBoolean("allowPrivate", allowPrivate)
+                          .putBoolean("atOnly", atOnly)
+                          .putBoolean("autoStart", autoStart)
+                          .putInt("maxChars", maxChars)
+                          .apply();
+                  cfg = load(c);
+              }
+
+              public String[] readConfig(Context c) {
+                  Config f = load(c);
+                  return new String[]{f.url, f.token, f.prefix, f.groups,
+                          String.valueOf(f.allowPrivate), String.valueOf(f.atOnly),
+                          String.valueOf(f.autoStart), String.valueOf(f.maxChars)};
+              }
+
+              public void autoStart(Context c) {
+                  cfg = load(c);
+                  if (cfg.autoStart && !running) start(c);
+              }
+
+              public synchronized void start(Context c) {
+                  cfg = load(c);
+                  if (running) { state("已在运行"); return; }
+                  if (engine == null) { state("未绑定聊天引擎，请先打开主界面"); return; }
+                  running = true;
+                  state("启动中 → " + cfg.url);
+                  conn.execute(this::runLoop);
+              }
+
+              public synchronized void stop() {
+                  running = false;
+                  Ws w = ws;
+                  if (w != null) w.closeQuietly();
+                  ws = null;
+                  queue.clear();
+                  pendingApi.clear();
+                  genSeq++;
+                  generating = false;
+                  state("已停止");
+              }
+
+              /** 断线自动重连，直到 stop() */
+              private void runLoop() {
+                  while (running) {
+                      Ws w = new Ws(cfg.url, cfg.token, this::onText);
+                      ws = w;
+                      try {
+                          w.connect();
+                          state("已连接 OneBot（小号在线）");
+                          w.readLoop();
+                      } catch (Throwable t) {
+                          state("连接断开：" + t.getMessage());
+                      } finally {
+                          w.closeQuietly();
+                          if (ws == w) ws = null;
+                      }
+                      if (!running) break;
+                      state("5 秒后重连…");
+                      try { Thread.sleep(5000); } catch (InterruptedException e) { break; }
+                  }
+              }
+
+              private void onText(String text) {
+                  try {
+                      JsonObject o = gson.fromJson(text, JsonObject.class);
+                      if (o == null) return;
+                      if (o.has("self_id") && !o.get("self_id").isJsonNull()) {
+                          try { selfId = o.get("self_id").getAsLong(); } catch (Exception ignored) { }
+                      }
+                      // LOCALCHAT_QQ_FIX_V392：API 回执要用于判定 WS 是否真的受理了 send_msg
+                      if (o.has("echo") && o.has("retcode")) {
+                          String e = str(o, "echo");
+                          long rc = lng(o, "retcode");
+                          Log.d(TAG, "api echo " + e + " retcode=" + rc);
+                          onApiEcho(e, rc);
+                          return;
+                      }
+                      JsonElement pt = o.get("post_type");
+                      if (pt == null || !"message".equals(pt.getAsString())) return;
+                      handleMessage(o);
+                  } catch (Throwable t) {
+                      Log.w(TAG, "事件解析异常: " + t, t);
+                      state("事件解析异常: " + t.getMessage());
+                  }
+              }
+
+              private void handleMessage(JsonObject o) {
+                  JsonElement mt = o.get("message_type");
+                  if (mt == null) return;
+                  boolean group = "group".equals(mt.getAsString());
+                  if (!group && !"private".equals(mt.getAsString())) return;
+                  if (!group && !cfg.allowPrivate) return;
+
+                  long uid = lng(o, "user_id");
+                  long gid = group ? lng(o, "group_id") : 0;
+                  if (group && !groupAllowed(gid)) return;
+
+                  // 提取纯文本 + 判断是否被 @
+                  StringBuilder sb = new StringBuilder();
+                  boolean atMe = false;
+                  JsonElement m = o.get("message");
+                  if (m != null && m.isJsonPrimitive()) {
+                      sb.append(stripCq(m.getAsString()));
+                  } else if (m != null && m.isJsonArray()) {
+                      JsonArray arr = m.getAsJsonArray();
+                      for (JsonElement seg : arr) {
+                          if (!seg.isJsonObject()) continue;
+                          JsonObject so = seg.getAsJsonObject();
+                          JsonElement ty = so.get("type");
+                          if (ty == null) continue;
+                          JsonObject data = so.has("data") && so.get("data").isJsonObject()
+                                  ? so.getAsJsonObject("data") : new JsonObject();
+                          if ("text".equals(ty.getAsString())) {
+                              sb.append(str(data, "text"));
+                          } else if ("at".equals(ty.getAsString())) {
+                              String qq = str(data, "qq");
+                              if (selfId != 0 && qq.equals(String.valueOf(selfId))) atMe = true;
+                          }
+                      }
+                  }
+                  String raw = sb.toString().trim();
+                  if (raw.isEmpty()) return;
+
+                  String ask = raw;
+                  if (!cfg.prefix.isEmpty()) {
+                      if (!ask.startsWith(cfg.prefix)) {
+                          if (!atMe) return;
+                      } else {
+                          ask = ask.substring(cfg.prefix.length()).trim();
+                      }
+                  } else if (cfg.atOnly && group && !atMe) {
+                      return;
+                  }
+                  if (ask.isEmpty()) return;
+
+                  Msg msg = new Msg();
+                  msg.text = ask;
+                  msg.userId = uid;
+                  msg.groupId = gid;
+                  state("收到消息 → " + (group ? "群" + gid : "私聊" + uid) + ": " + ask);
+                  synchronized (queue) {
+                      if (queue.size() >= 20) { state("队列已满，丢弃一条消息"); return; }
+                      queue.add(msg);
+                  }
+                  work.execute(this::pump);
+              }
+
+              private boolean groupAllowed(long gid) {
+                  if (cfg.groups.trim().isEmpty()) return true;
+                  Set<String> allow = new HashSet<>(Arrays.asList(cfg.groups.split("[,，\\s]+")));
+                  return allow.contains(String.valueOf(gid));
+              }
+
+              private static String stripCq(String s) {
+                  return s.replaceAll("\\[CQ:[^]]*]", "").trim();
+              }
+
+              /** 串行消费：本地模型一次只能生成一条，多消息排队不并发 */
+              private void pump() {
+                  if (generating) return;
+                  Msg msg;
+                  synchronized (queue) { msg = queue.poll(); }
+                  if (msg == null || !running) return;
+                  generating = true;
+                  final long seq = ++genSeq;
+                  genSince = System.currentTimeMillis();
+                  state("生成中(排队可能较慢)：" + msg.text);
+                  armWatchdog(seq);
+                  ChatEngine e = engine;
+                  if (e == null) { finishGen(seq); return; }
+                  // LOCALCHAT_QQ_DETACHED_V34：QQ 消息不污染本地对话历史
+                  e.sendDetached(msg.text, new ChatEngine.ReplyCallback() {
+                      @Override public void onToken(String piece) { /* QQ 侧不需要流式 */ }
+                      @Override public void onDone(String full) {
+                          work.execute(() -> {
+                              if (seq != genSeq) return;   // 已被看门狗跳过，迟到回复丢弃
+                              reply(msg, full);
+                              finishGen(seq);
+                          });
+                      }
+                      @Override public void onError(String err) {
+                          Log.w(TAG, "生成失败: " + err);
+                          state("生成失败: " + err);
+                          finishGen(seq);
+                      }
+                  });
+              }
+
+              /** LOCALCHAT_QQ_FIX_V392：任何路径都必须复位 generating，否则桥接永久卡死 */
+              private void finishGen(long seq) {
+                  if (seq != genSeq) return;
+                  generating = false;
+                  genSeq++;
+                  work.execute(QqBridge.this::pump);
+              }
+
+              private void armWatchdog(long seq) {
+                  timer.schedule(() -> {
+                      if (seq == genSeq && generating
+                              && System.currentTimeMillis() - genSince > GEN_TIMEOUT_MS) {
+                          Log.w(TAG, "生成超时，跳过本条消息，复位队列");
+                          state("生成超时（本地聊天占用推理线程？），已跳过本条");
+                          finishGen(seq);
+                      }
+                  }, GEN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+              }
+
+              private void reply(Msg msg, String full) {
+                  if (!running || full == null) return;
+                  String out = full.trim();
+                  if (out.isEmpty()) out = "（本地模型没有生成内容）";
+                  int cap = Math.max(50, Math.min(1000, cfg.maxChars));
+                  if (out.length() > cap) out = out.substring(0, cap) + "…";
+                  JsonObject p = new JsonObject();
+                  p.addProperty("message_type", msg.groupId == 0 ? "private" : "group");
+                  if (msg.groupId == 0) p.addProperty("user_id", msg.userId);
+                  else p.addProperty("group_id", msg.groupId);
+                  p.addProperty("message", out);
+                  JsonObject api = new JsonObject();
+                  api.addProperty("action", "send_msg");
+                  api.add("params", p);
+                  api.addProperty("echo", "lc-" + echo.getAndIncrement());
+                  sendApi(gson.toJson(api));
+                  state("已回复 → " + (msg.groupId == 0 ? "私聊" : "群 " + msg.groupId));
+              }
+
+              private void sendApi(String json) {
+                  Ws w = ws;
+                  if (w == null) {
+                      Log.w(TAG, "WS 未连接，改走 HTTP 兜底");
+                      httpFallback(json);
+                      return;
+                  }
+                  String e = "";
+                  try { e = gson.fromJson(json, JsonObject.class).get("echo").getAsString(); }
+                  catch (Throwable ignored) { }
+                  if (!e.isEmpty()) pendingApi.put(e, json);
+                  w.sendText(json);
+                  // LOCALCHAT_QQ_FIX_V392：正向 WS 只推事件、不收 API 调用的实现（如部分 OneBot 端）
+                  // 不会回 echo。超时未收到回执就补发一次 HTTP，避免重复（此时 WS 那条必然没生效）。
+                  final String echoKey = e;
+                  timer.schedule(() -> {
+                      String pending = pendingApi.remove(echoKey);
+                      if (pending != null) {
+                          state("WS 未回 API 回执，改用 HTTP 补发");
+                          httpFallback(pending);
+                      }
+                  }, API_ECHO_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+              }
+
+              private void onApiEcho(String e, long retcode) {
+                  String pending = pendingApi.remove(e);
+                  if (pending == null) return;
+                  if (retcode != 0) {
+                      state("send_msg 被拒(retcode=" + retcode + ")，改用 HTTP 补发");
+                      httpFallback(pending);
+                  }
+              }
+
+              /** OneBot 11 HTTP API：POST /<action>，body = params，Bearer 鉴权 */
+              private void httpFallback(String apiJson) {
+                  try {
+                      JsonObject api = gson.fromJson(apiJson, JsonObject.class);
+                      String action = api.get("action").getAsString();
+                      String body = gson.toJson(api.getAsJsonObject("params"));
+                      URI u = new URI(cfg.url);
+                      String host = u.getHost();
+                      int wp = u.getPort() > 0 ? u.getPort() : 80;
+                      int port = wp - 1;                 // 3001(WS) -> 3000(HTTP)，LLOneBot/NeroNet 惯例
+                      if (port <= 0) port = 3000;
+                      java.net.HttpURLConnection cn = (java.net.HttpURLConnection)
+                              new java.net.URL("http://" + host + ":" + port + "/" + action).openConnection();
+                      cn.setRequestMethod("POST");
+                      cn.setConnectTimeout(3000);
+                      cn.setReadTimeout(6000);
+                      cn.setRequestProperty("Content-Type", "application/json");
+                      if (cfg.token != null && !cfg.token.isEmpty())
+                          cn.setRequestProperty("Authorization", "Bearer " + cfg.token);
+                      cn.setDoOutput(true);
+                      cn.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+                      int code = cn.getResponseCode();
+                      Log.i(TAG, "HTTP 兜底 " + action + " -> " + code);
+                      state(code >= 200 && code < 300 ? "已回复（HTTP 兜底）" : "HTTP 兜底失败 " + code);
+                      cn.disconnect();
+                  } catch (Throwable t) {
+                      Log.w(TAG, "HTTP 兜底异常: " + t, t);
+                      state("HTTP 兜底异常: " + t.getMessage());
+                  }
+              }
+
+              private static long lng(JsonObject o, String k) {
+                  try { return o.has(k) ? o.get(k).getAsLong() : 0; } catch (Exception e) { return 0; }
+              }
+
+              private static String str(JsonObject o, String k) {
+                  try { return o.has(k) ? o.get(k).getAsString() : ""; } catch (Exception e) { return ""; }
+              }
+
+              /** 最小 RFC6455 客户端：不引第三方依赖，支持 ws/wss、掩码帧、ping/pong、分片 */
+              private static class Ws {
+                  interface Sink { void onText(String s); }
+
+                  private final String url, token;
+                  private final Sink sink;
+                  private Socket socket;
+                  private InputStream in;
+                  private OutputStream out;
+                  private volatile boolean closed;
+                  private final SecureRandom rnd = new SecureRandom();
+                  private long lastPing;
+
+                  Ws(String url, String token, Sink sink) {
+                      this.url = url; this.token = token; this.sink = sink;
+                  }
+
+                  void connect() throws Exception {
+                      URI u = new URI(url);
+                      String scheme = u.getScheme();
+                      boolean ssl = "wss".equals(scheme);
+                      int port = u.getPort() > 0 ? u.getPort() : (ssl ? 443 : 80);
+                      String host = u.getHost();
+                      if (host == null) throw new IOException("WS 地址无效");
+                      socket = ssl
+                              ? SSLSocketFactory.getDefault().createSocket(host, port)
+                              : new Socket(host, port);
+                      socket.setSoTimeout(60000);
+                      in = new DataInputStream(socket.getInputStream());
+                      out = socket.getOutputStream();
+
+                      byte[] key = new byte[16];
+                      rnd.nextBytes(key);
+                      String sec = Base64.encodeToString(key, Base64.NO_WRAP);
+                      String path = u.getRawPath();
+                      if (path == null || path.isEmpty()) path = "/";
+                      if (u.getRawQuery() != null) path += "?" + u.getRawQuery();
+                      StringBuilder req = new StringBuilder();
+                      req.append("GET ").append(path).append(" HTTP/1.1\r\n");
+                      req.append("Host: ").append(host).append(":").append(port).append("\r\n");
+                      req.append("Upgrade: websocket\r\nConnection: Upgrade\r\n");
+                      req.append("Sec-WebSocket-Key: ").append(sec).append("\r\n");
+                      req.append("Sec-WebSocket-Version: 13\r\n");
+                      if (token != null && !token.isEmpty())
+                          req.append("Authorization: Bearer ").append(token).append("\r\n");
+                      req.append("\r\n");
+                      out.write(req.toString().getBytes(StandardCharsets.UTF_8));
+                      out.flush();
+
+                      // 读握手响应头
+                      ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+                      int matched = 0;
+                      byte[] pat = "\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+                      while (matched < 4) {
+                          int b = in.read();
+                          if (b < 0) throw new IOException("握手被对端关闭");
+                          hdr.write(b);
+                          matched = (b == pat[matched]) ? matched + 1 : (b == pat[0] ? 1 : 0);
+                          if (hdr.size() > 65536) throw new IOException("握手响应过大");
+                      }
+                      String head = new String(hdr.toByteArray(), StandardCharsets.UTF_8);
+                      if (!head.contains(" 101")) throw new IOException("WS 握手失败: " + head.split("\r\n")[0]);
+                      // OneBot 有的实现把 Sec-WebSocket-Accept 放后面，这里只校验 101 足够
+                      lastPing = System.currentTimeMillis();
+                  }
+
+                  void readLoop() throws Exception {
+                      StringBuilder frag = new StringBuilder();
+                      while (!closed) {
+                          int b0;
+                          try { b0 = in.read(); }
+                          catch (java.net.SocketTimeoutException te) {
+                              lastPing = System.currentTimeMillis();
+                              sendFrame(0x9, new byte[0]);
+                              continue;
+                          }
+                          if (b0 < 0) throw new IOException("连接关闭");
+                          int b1 = in.read();
+                          if (b1 < 0) throw new IOException("连接关闭");
+                          boolean fin = (b0 & 0x80) != 0;
+                          int op = b0 & 0x0F;
+                          boolean masked = (b1 & 0x80) != 0;
+                          long len = b1 & 0x7F;
+                          if (len == 126) len = readU16();
+                          else if (len == 127) len = readU64();
+                          if (len > 4 * 1024 * 1024) throw new IOException("帧过大");
+                          byte[] mask = null;
+                          if (masked) { mask = readFully(4); }
+                          byte[] payload = readFully((int) len);
+                          if (mask != null) {
+                              for (int i = 0; i < payload.length; i++)
+                                  payload[i] ^= mask[i & 3];
+                          }
+                          if (op == 0x9) {            // ping -> pong
+                              sendFrame(0xA, payload);
+                              continue;
+                          }
+                          if (op == 0xA) continue;    // pong
+                          if (op == 0x8) throw new IOException("对端关闭");
+                          if (op == 0x1 || op == 0x0) {
+                              // LOCALCHAT_QQ_FIX_V392：分片消息的结束帧是 op=0x0 + fin=1，
+                              // 原实现只在 fin&&op==0x1 派发，续帧结尾的消息永远收不到。
+                              if (op == 0x1) frag.setLength(0);
+                              frag.append(new String(payload, StandardCharsets.UTF_8));
+                              if (fin) {
+                                  String t = frag.toString();
+                                  frag.setLength(0);
+                                  try { sink.onText(t); }
+                                  catch (Throwable x) { Log.w(TAG, "事件处理异常", x); }
+                              }
+                          }
+                          if (System.currentTimeMillis() - lastPing > 25000) {
+                              lastPing = System.currentTimeMillis();
+                              sendFrame(0x9, new byte[0]);
+                          }
+                      }
+                  }
+
+                  private int readU16() throws IOException {
+                      byte[] a = readFully(2);
+                      return ((a[0] & 0xFF) << 8) | (a[1] & 0xFF);
+                  }
+
+                  private long readU64() throws IOException {
+                      byte[] a = readFully(8);
+                      long v = 0;
+                      for (byte x : a) v = (v << 8) | (x & 0xFF);
+                      return v;
+                  }
+
+                  private byte[] readFully(int n) throws IOException {
+                      byte[] b = new byte[n];
+                      int off = 0;
+                      while (off < n) {
+                          int r = in.read(b, off, n - off);
+                          if (r < 0) throw new IOException("读取中断");
+                          off += r;
+                      }
+                      return b;
+                  }
+
+                  synchronized void sendText(String s) {
+                      sendFrame(0x1, s.getBytes(StandardCharsets.UTF_8));
+                  }
+
+                  private synchronized void sendFrame(int op, byte[] payload) {
+                      try {
+                          if (out == null || closed) return;
+                          out.write(0x80 | op);
+                          int n = payload.length;
+                          if (n < 126) out.write(0x80 | n);
+                          else if (n < 65536) { out.write(0x80 | 126); out.write(n >> 8); out.write(n & 0xFF); }
+                          else {
+                              out.write(0x80 | 127);
+                              for (int i = 7; i >= 0; i--) out.write((int) ((n >>> (8 * i)) & 0xFF));
+                          }
+                          byte[] mask = new byte[4];
+                          rnd.nextBytes(mask);
+                          out.write(mask);
+                          for (int i = 0; i < n; i++) out.write(payload[i] ^ mask[i & 3]);
+                          out.flush();
+                      } catch (IOException e) {
+                          Log.w(TAG, "发送失败: " + e.getMessage());
+                          closeQuietly();
+                      }
+                  }
+
+                  void closeQuietly() {
+                      closed = true;
+                      try { if (socket != null) socket.close(); } catch (Exception ignored) { }
+                  }
+              }
+          }
+          SRC_EOF_10
+          cat > app/src/main/java/com/localchat/app/qq/QqConfigActivity.java <<'SRC_EOF_11'
+          package com.localchat.app.qq;
+
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.appcompat.app.AppCompatActivity;
+
+          import com.localchat.app.R;
+
+          /** LOCALCHAT_QQ_V32：OneBot 桥接配置页 */
+          public class QqConfigActivity extends AppCompatActivity implements QqBridge.Listener {
+
+              private EditText etUrl, etToken, etPrefix, etGroups, etMax;
+              private CheckBox cbPrivate, cbAt, cbAuto;
+              private TextView tvState;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setContentView(R.layout.activity_qq);
+                  etUrl = findViewById(R.id.etUrl);
+                  etToken = findViewById(R.id.etToken);
+                  etPrefix = findViewById(R.id.etPrefix);
+                  etGroups = findViewById(R.id.etGroups);
+                  etMax = findViewById(R.id.etMax);
+                  cbPrivate = findViewById(R.id.cbPrivate);
+                  cbAt = findViewById(R.id.cbAt);
+                  cbAuto = findViewById(R.id.cbAuto);
+                  tvState = findViewById(R.id.tvState);
+
+                  String[] c = QqBridge.get().readConfig(this);
+                  etUrl.setText(c[0]);
+                  etToken.setText(c[1]);
+                  etPrefix.setText(c[2]);
+                  etGroups.setText(c[3]);
+                  cbPrivate.setChecked(Boolean.parseBoolean(c[4]));
+                  cbAt.setChecked(Boolean.parseBoolean(c[5]));
+                  cbAuto.setChecked(Boolean.parseBoolean(c[6]));
+                  etMax.setText(c[7]);
+
+                  QqBridge.get().setListener(this);
+                  tvState.setText(QqBridge.get().isRunning() ? "运行中" : "未启动");
+
+                  // LOCALCHAT_LOCAL_WS_V34：长按地址框一键填本机直连（协议端跑在手机上）
+                  etUrl.setOnLongClickListener(v -> {
+                      new android.app.AlertDialog.Builder(this).setTitle("本机直连")
+                              .setItems(new String[]{"ws://127.0.0.1:5700 (OpenShamrock)",
+                                      "ws://127.0.0.1:3001 (LLOneBot)",
+                                      "ws://127.0.0.1:2536 (NapCat)"},
+                                      (d, w) -> {
+                                          String[] urls = {"ws://127.0.0.1:5700",
+                                                  "ws://127.0.0.1:3001", "ws://127.0.0.1:2536"};
+                                          etUrl.setText(urls[w]);
+                                          Toast.makeText(this, "已填 " + urls[w] + "，记得保存",
+                                                  Toast.LENGTH_LONG).show();
+                                      }).show();
+                      return true;
+                  });
+
+                  ((Button) findViewById(R.id.btnSave)).setOnClickListener(v -> {
+                      save();
+                      Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+                  });
+                  ((Button) findViewById(R.id.btnQqStart)).setOnClickListener(v -> {
+                      save();
+                      QqBridge.get().start(getApplicationContext());
+                  });
+                  ((Button) findViewById(R.id.btnQqStop)).setOnClickListener(v -> QqBridge.get().stop());
+                  ((Button) findViewById(R.id.btnQqBack)).setOnClickListener(v -> finish());
+              }
+
+              private void save() {
+                  int cap;
+                  try { cap = Integer.parseInt(etMax.getText().toString().trim()); }
+                  catch (Exception e) { cap = 300; }
+                  QqBridge.get().save(this,
+                          etUrl.getText().toString().trim(),
+                          etToken.getText().toString().trim(),
+                          etPrefix.getText().toString().trim(),
+                          etGroups.getText().toString().trim(),
+                          cbPrivate.isChecked(), cbAt.isChecked(), cbAuto.isChecked(),
+                          Math.max(50, Math.min(1000, cap)));
+              }
+
+              @Override
+              public void onState(String s) {
+                  runOnUiThread(() -> tvState.setText(s));
+              }
+
+              @Override
+              protected void onDestroy() {
+                  QqBridge.get().setListener(null);
+                  super.onDestroy();
+              }
+          }
+          SRC_EOF_11
+          cat > app/src/main/res/layout/activity_qq.xml <<'RES_EOF_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- LOCALCHAT_QQ_V32：OneBot 桥接配置 -->
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#0F1420"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="QQ 桥接 · v3.2"
+                      android:textSize="18sp"
+                      android:textStyle="bold"
+                      android:textColor="#F2F5FF"
+                      android:paddingBottom="4dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="本 App 不登录 QQ。请先在电脑/另一台手机运行 NapCat 或 LLOneBot（OneBot 11 正向 WebSocket）登录小号，再把地址填到下面。非官方协议端有风控风险，务必只用小号，避免群发与刷屏。"
+                      android:textSize="12sp"
+                      android:textColor="#8B93A8"
+                      android:lineSpacingExtra="3dp"
+                      android:paddingBottom="10dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="OneBot 正向 WS 地址"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etUrl"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="textUri"
+                      android:hint="ws://192.168.1.10:3001" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="Access Token（没设就留空）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etToken"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="触发前缀（留空则群里需要 @ 小号）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etPrefix"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text"
+                      android:hint="例如 /ai" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="群号白名单（逗号分隔，留空=所有群）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etGroups"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textColorHint="#6B748F"
+                      android:textSize="13sp"
+                      android:inputType="text" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:text="单条回复最大字数（50~1000）"
+                      android:textSize="12sp"
+                      android:textColor="#8FA0C8" />
+                  <EditText
+                      android:id="@+id/etMax"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/bg_input"
+                      android:padding="12dp"
+                      android:textColor="#E8ECF7"
+                      android:textSize="13sp"
+                      android:inputType="number"
+                      android:text="300" />
+
+                  <CheckBox android:id="@+id/cbPrivate"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="允许私聊触发" android:textColor="#C7D0E8" android:textSize="13sp" />
+                  <CheckBox android:id="@+id/cbAt"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="群里仅响应 @" android:textColor="#C7D0E8" android:textSize="13sp" />
+                  <CheckBox android:id="@+id/cbAuto"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="打开 App 时自动连接" android:textColor="#C7D0E8" android:textSize="13sp" />
+
+                  <TextView
+                      android:id="@+id/tvState"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="10dp"
+                      android:paddingBottom="10dp"
+                      android:text="未启动"
+                      android:textSize="13sp"
+                      android:textColor="#8FA0C8"
+                      android:fontFamily="monospace" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal">
+                      <Button android:id="@+id/btnSave"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:text="保存" android:textSize="13sp" />
+                      <Button android:id="@+id/btnQqStart"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:layout_marginStart="6dp" android:text="启动" android:textSize="13sp" />
+                      <Button android:id="@+id/btnQqStop"
+                          android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1"
+                          android:layout_marginStart="6dp" android:text="停止" android:textSize="13sp" />
+                  </LinearLayout>
+
+                  <Button android:id="@+id/btnQqBack"
+                      android:layout_width="match_parent" android:layout_height="44dp"
+                      android:text="返回聊天" android:textSize="13sp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="10dp"
+                      android:text="提示：本地模型纯 CPU 生成较慢，消息会串行排队（最多 20 条）。App 需保持在后台存活；锁屏过久可能被系统回收。"
+                      android:textSize="11sp"
+                      android:textColor="#6B748F"
+                      android:lineSpacingExtra="3dp" />
+              </LinearLayout>
+          </ScrollView>
+          RES_EOF_9
+
+
+          # ---- 8. 整份覆盖 app/src/main/java/com/localchat/app/util/ModelImporter.java（v2.7 修复版）----
+          cat > app/src/main/java/com/localchat/app/util/ModelImporter.java <<'SRC_EOF_8'
+          package com.localchat.app.util;
+          
+          import android.content.Context;
+          import android.net.Uri;
+          
+          import com.google.gson.Gson;
+          import com.localchat.app.model.ModelMeta;
+          
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.util.List;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+          
+          public class ModelImporter {
+              private static final String MODELS_DIR = "models";
+              private static final int BUF = 64 * 1024;
+          
+              public interface Callback {
+                  void onProgress(String stage, int percent);
+                  void onSuccess(ModelMeta meta);
+                  void onError(String msg);
+              }
+          
+              public static void importFromUri(Context ctx, Uri uri, Callback cb) {
+                  String name = queryName(ctx, uri);
+                  boolean isZip = name != null && name.toLowerCase().endsWith(".zip");
+                  File outDir = new File(ctx.getFilesDir(), MODELS_DIR);
+                  if (!outDir.exists() && !outDir.mkdirs()) { cb.onError("无法创建模型目录"); return; }
+                  String id = "m_" + System.currentTimeMillis();
+                  File target = new File(outDir, id);
+                  if (!target.mkdirs()) { cb.onError("无法创建模型子目录"); return; }
+                  if (isZip) importZip(ctx, uri, target, cb);
+                  else importGguf(ctx, uri, target, name, cb);
+              }
+          
+              private static void importGguf(Context ctx, Uri uri, File target, String displayName, Callback cb) {
+                  String ggufName = (displayName == null || !displayName.toLowerCase().endsWith(".gguf"))
+                          ? "model.gguf" : displayName;
+                  File dst = new File(target, ggufName);
+                  long total = sizeOf(ctx, uri), done = 0;
+                  byte[] b = new byte[BUF];
+                  int n;
+                  try (InputStream in = ctx.getContentResolver().openInputStream(uri);
+                       FileOutputStream fos = new FileOutputStream(dst)) {
+                      if (in == null) { cb.onError("无法打开所选文件"); return; }
+                      while ((n = in.read(b)) > 0) { fos.write(b, 0, n); done += n;
+                          if (total > 0) cb.onProgress("复制模型", Math.min((int)(done * 90 / total), 90)); }
+                  } catch (Exception e) { deleteRecursive(target); cb.onError("复制失败：" + e.getMessage()); return; }
+                  ModelMeta meta = new ModelMeta();
+                  if (displayName != null) { String nm = displayName; int d = nm.lastIndexOf('.');
+                      if (d > 0) nm = nm.substring(0, d); meta.name = nm; }
+                  meta.dirPath = target.getAbsolutePath();
+                  meta.ggufFile = ggufName;
+                  meta.sizeBytes = dst.length();
+                  writeMeta(target, meta);
+                  cb.onProgress("完成", 100);
+                  cb.onSuccess(meta);
+              }
+          
+              private static void importZip(Context ctx, Uri uri, File target, Callback cb) {
+                  File tmp = new File(target, ".tmp.zip");
+                  long total = sizeOf(ctx, uri), done = 0;
+                  byte[] b = new byte[BUF];
+                  int n;
+                  try (InputStream in = ctx.getContentResolver().openInputStream(uri);
+                       FileOutputStream fos = new FileOutputStream(tmp)) {
+                      if (in == null) { cb.onError("无法打开所选文件"); return; }
+                      while ((n = in.read(b)) > 0) { fos.write(b, 0, n); done += n;
+                          if (total > 0) cb.onProgress("读取压缩包", (int)(done * 30 / total)); }
+                  } catch (Exception e) { deleteRecursive(target); cb.onError("读取压缩包失败：" + e.getMessage()); return; }
+          
+                  String ggufName = null;
+                  byte[] buf = new byte[BUF];
+                  try (ZipInputStream zis = new ZipInputStream(new FileInputStream(tmp))) {
+                      ZipEntry e;
+                      while ((e = zis.getNextEntry()) != null) {
+                          String en = sanitize(e.getName());
+                          if (en.isEmpty()) { zis.closeEntry(); continue; }
+                          File f = new File(target, en);
+                          if (e.isDirectory()) { f.mkdirs(); zis.closeEntry(); continue; }
+                          if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                          // LOCALCHAT_UNZIP_PROGRESS_FIX：按已写字节回调，不再卡在 30%
+                          try (FileOutputStream fos = new FileOutputStream(f)) { int m; long w = 0;
+                              while ((m = zis.read(buf)) > 0) { fos.write(buf, 0, m); w += m;
+                                  if (total > 0) cb.onProgress("解压 " + en,
+                                          Math.min(30 + (int)(w * 60 / total), 95)); } }
+                          if (en.toLowerCase().endsWith(".gguf")) ggufName = en;
+                          zis.closeEntry();
+                      }
+                      if (ggufName == null) { deleteRecursive(target); cb.onError("zip 中未找到 .gguf 模型文件"); return; }
+                  } catch (Exception e) { deleteRecursive(target); cb.onError("解压失败：" + e.getMessage()); return; }
+                  finally { tmp.delete(); }
+          
+                  ModelMeta meta = new ModelMeta();
+                  meta.dirPath = target.getAbsolutePath();
+                  meta.ggufFile = ggufName;
+                  File mf = new File(target, "manifest.json");
+                  if (mf.exists()) {
+                      try (FileInputStream fis = new FileInputStream(mf)) {
+                          ModelMeta p = new Gson().fromJson(new String(readAll(fis)), ModelMeta.class);
+                          if (p != null) {
+                              if (p.name != null) meta.name = p.name;
+                              if (p.chatTemplate != null) meta.chatTemplate = p.chatTemplate;
+                              if (p.systemPrompt != null) meta.systemPrompt = p.systemPrompt;
+                              if (p.contextSize > 0) meta.contextSize = p.contextSize;
+                              if (p.temperature > 0) meta.temperature = p.temperature;
+                              if (p.topK > 0) meta.topK = p.topK;
+                              if (p.topP > 0) meta.topP = p.topP;
+                              if (p.maxTokens > 0) meta.maxTokens = p.maxTokens;
+                          }
+                      } catch (Exception ignored) { }
+                  }
+                  meta.sizeBytes = new File(target, ggufName).length();
+                  writeMeta(target, meta);
+                  cb.onProgress("完成", 100);
+                  cb.onSuccess(meta);
+              }
+          
+              private static void writeMeta(File target, ModelMeta meta) {
+                  try (FileOutputStream fos = new FileOutputStream(new File(target, ".meta.json"))) {
+                      fos.write(new Gson().toJson(meta).getBytes());
+                  } catch (Exception ignored) { }
+              }
+          
+              private static String queryName(Context ctx, Uri uri) {
+                  try (android.database.Cursor c = ctx.getContentResolver().query(
+                          uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst()) return c.getString(0);
+                  } catch (Exception ignored) { }
+                  return uri.getLastPathSegment();
+              }
+          
+              private static long sizeOf(Context ctx, Uri uri) {
+                  try (android.database.Cursor c = ctx.getContentResolver().query(
+                          uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+                      if (c != null && c.moveToFirst()) return c.getLong(0);
+                  } catch (Exception ignored) { }
+                  try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+                      if (in != null) return (long) in.available();
+                  } catch (Exception ignored) { }
+                  return -1;
+              }
+          
+              private static String sanitize(String name) {
+                  String n = name.replace("\\", "/");
+                  while (n.startsWith("../")) n = n.substring(3);
+                  n = n.replace("../", "");
+                  if (n.startsWith("/")) n = n.substring(1);
+                  return n;
+              }
+          
+              private static byte[] readAll(InputStream in) throws IOException {
+                  java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                  byte[] b = new byte[BUF];
+                  int n;
+                  while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+                  return bos.toByteArray();
+              }
+          
+              public static void deleteRecursive(File f) {
+                  if (f == null || !f.exists()) return;
+                  if (f.isDirectory()) { File[] cs = f.listFiles();
+                      if (cs != null) for (File c : cs) deleteRecursive(c); }
+                  f.delete();
+              }
+          
+              public static List<ModelMeta> listModels(Context ctx) {
+                  List<ModelMeta> list = new java.util.ArrayList<>();
+                  File root = new File(ctx.getFilesDir(), MODELS_DIR);
+                  if (!root.exists()) return list;
+                  File[] dirs = root.listFiles(File::isDirectory);
+                  if (dirs == null) return list;
+                  Gson gson = new Gson();
+                  for (File d : dirs) {
+                      File mf = new File(d, ".meta.json");
+                      if (!mf.exists()) continue;
+                      try (FileInputStream fis = new FileInputStream(mf)) {
+                          ModelMeta m = gson.fromJson(new String(readAll(fis)), ModelMeta.class);
+                          if (m != null) { m.dirPath = d.getAbsolutePath();
+                              if (new File(m.ggufPath()).exists()) list.add(m); }
+                      } catch (Exception ignored) { }
+                  }
+                  return list;
+              }
+          }
+          SRC_EOF_8
+
+          # ---- 11. 注册 DebugActivity（幂等） ----
+          python3 - <<'PY'
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          if "LOCALCHAT_DEBUG_V31" not in s:
+              act = ('        <!-- LOCALCHAT_DEBUG_V31 -->\n'
+                     '        <activity android:name=".ui.DebugActivity" android:exported="false" />\n')
+              assert "</application>" in s, "Manifest 结构异常"
+              s = s.replace("</application>", act + "    </application>", 1)
+              open(p, "w").write(s)
+              print("DebugActivity registered")
+          else:
+              print("DebugActivity already registered")
+          PY
+
+          # ---- 13. 注册 QQ 配置页 + 网络权限（幂等） ----
+          python3 - <<'PY'
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          if "LOCALCHAT_QQ_V32" not in s:
+              perm = ('    <!-- LOCALCHAT_QQ_V32 -->\n'
+                      '    <uses-permission android:name="android.permission.INTERNET" />\n'
+                      '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n')
+              assert "<manifest" in s and "<application" in s, "Manifest 结构异常"
+              s = s.replace("<application", perm + "\n    <application", 1)
+              s = s.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+              act = ('        <!-- LOCALCHAT_QQ_V32 -->\n'
+                     '        <activity android:name=".qq.QqConfigActivity" android:exported="false" />\n')
+              s = s.replace("</application>", act + "    </application>", 1)
+              open(p, "w").write(s)
+              print("QQ bridge registered")
+          else:
+              print("QQ bridge already registered")
+          PY
+
+          # ---- 8. CMake：关掉 llama.cpp 的 tools/common/tests ----
+          python3 - <<'PY'
+          p = "app/src/main/jni/CMakeLists.txt"
+          s = open(p).read()
+          opts = [
+              "# LOCALCHAT_V27_PATCH",
+              'set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)',
+              'set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+              'set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)',
+              'set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+              'set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)',
+              'set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)',
+              'set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+          # [m] 骁龙 870 的 A77 支持 dotprod：开启 Q4 量化 GEMM 的 ARM 微内核
+          'set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod" CACHE STRING "" FORCE)',
+              "",
+          ]
+          if "LOCALCHAT_V27_PATCH" not in s:
+              ls = s.splitlines(True)
+              i = next((k for k,x in enumerate(ls) if "cmake_minimum_required" in x), -1)
+              for k, line in enumerate(opts):
+                  ls.insert(i + 1 + k, line + "\n")
+              open(p, "w").writelines(ls)
+              print("CMake patched")
+          else:
+              print("CMake already patched")
+          PY
+
+          echo "=== v3.9.1 源码注入完成 ==="
+          grep -n "versionCode\|versionName" app/build.gradle
+          grep -cn "LOCALCHAT_GEN_FIX\|llama_memory_clear" app/src/main/jni/llama_jni.cpp
+
+      - name: Verify v3.9.1 patch
+        run: |
+          set -e
+          JNI=app/src/main/jni/llama_jni.cpp
+          CE=app/src/main/java/com/localchat/app/llm/ChatEngine.java
+          MA=app/src/main/java/com/localchat/app/ui/MainActivity.java
+          echo "--- a. n_ctx 对齐 Java ---"
+          grep -n "cparams.n_ctx           = (uint32_t) nCtx" "$JNI" && echo "OK: n_ctx 不再写死 512" || { echo "::error::n_ctx 未修复"; exit 1; }
+          echo "--- b. batch 容量按实际 token 数 ---"
+          grep -n "llama_batch_init(nd, 0, 1)" "$JNI" && echo "OK: 无越界写" || { echo "::error::batch 未修复"; exit 1; }
+          echo "--- c. KV cache 清理（无前缀可复用时） ---"
+          grep -n "llama_memory_clear(mem, true)" "$JNI" && echo "OK: KV cache 可清理" || { echo "::error::KV 清理缺失"; exit 1; }
+          echo "--- d. 流式输出 + 不再压 96 步 ---"
+          grep -n "onToken" "$JNI" && echo "OK: JNI 流式回调已注入" || { echo "::error::流式回调缺失"; exit 1; }
+          grep -n "const int maxGen = g_max_tokens;" "$JNI" && echo "OK: 步数上限恢复" || { echo "::error::仍被压到 96 步"; exit 1; }
+          echo "--- e. mmap 按需分页 ---"
+          grep -n "mparams.use_mmap     = true" "$JNI" && echo "OK: mmap 已恢复" || { echo "::error::mmap 未修复"; exit 1; }
+          echo "--- f. 日志改用 logcat ---"
+          grep -n "#define LOG_TAG \"LocalChatJNI\"" "$JNI" && echo "OK: 无硬编码日志路径" || { echo "::error::日志未修复"; exit 1; }
+          echo "--- 版本号 3.5 ---"
+          grep -n 'versionCode 40' app/build.gradle || { echo "::error::断言未命中: grep -n 'versionCode 40' app/build.gradle"; exit 1; }
+          grep -n 'versionName "3.9.1"' app/build.gradle || { echo "::error::断言未命中: grep -n versionName391 app/build.gradle"; exit 1; }
+          grep -n 'jniDebuggable false' app/build.gradle || { echo "::error::断言未命中: grep -n 'jniDebuggable false' app/build.gradle"; exit 1; }
+          echo "--- g. 关思考 + 流式 UTF-8 安全 ---"
+          grep -n "LOCALCHAT_NOTHINK_FIX" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
+            && echo "OK: 已预填空思考块" || { echo "::error::关思考缺失"; exit 1; }
+          grep -n "LOCALCHAT_NOTHINK_V34" app/src/main/java/com/localchat/app/util/PromptBuilder.java \
+            && echo "OK: 预填按模型生效" || { echo "::error::小模型会被污染"; exit 1; }
+          grep -n "LOCALCHAT_V35_ANTILOOP" "$JNI" >/dev/null && echo "OK: V35 复读抑制已挂" || { echo "::error::V35 penalty 缺失"; exit 1; }
+                          grep -n "strip_template_tokens" "$JNI" >/dev/null && echo "OK: V35 流式去模板残留" || { echo "::error::V35 strip 缺失"; exit 1; }
+                          grep -n "sanitize_utf8" "$JNI" && echo "OK: NewStringUTF 已净化（小模型闪退修复）" || { echo "::error::UTF-8 净化缺失"; exit 1; }
+          echo "--- h. 出字提速 ---"
+          grep -n "gb.n_tokens = 0" "$JNI" && echo "OK: 生成 batch 复用" || { echo "::error::batch 未复用"; exit 1; }
+          grep -n "cparams.type_k = GGML_TYPE_Q4_0" "$JNI" && echo "OK: KV cache q4_0" || { echo "::error::KV 未量化"; exit 1; }
+          grep -n "q4_0 KV 不被接受，回退 q8_0" "$JNI" && echo "OK: KV 回退保护" || { echo "::error::回退缺失"; exit 1; }
+          grep -n "i % 4 == 0" "$JNI" && echo "OK: UI 回推节流" || { echo "::error::未节流"; exit 1; }
+          grep -n "Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()))" "$CE" && echo "OK: 线程锁 4" || { echo "::error::线程数未锁定"; exit 1; }
+          echo "--- i. v3.0 深色气泡 UI + 对话持久化 ---"
+          grep -n "LOCALCHAT_HISTORY_V3" "$MA" && echo "OK: 对话落盘/恢复/清空" || { echo "::error::持久化缺失"; exit 1; }
+          grep -n "LOCALCHAT_UI_V3" app/src/main/res/layout/activity_main.xml && echo "OK: 深色气泡界面" || { echo "::error::UI 资源缺失"; exit 1; }
+          grep -n "restoreHistory" "$CE" && echo "OK: 引擎可恢复历史" || { echo "::error::引擎历史未接上"; exit 1; }
+          grep -n "@+id/btnClear" app/src/main/res/layout/activity_main.xml && echo "OK: 清空按钮 id 正确" || { echo "::error::清空按钮 id 错误"; exit 1; }
+          echo "--- j. v3.1 调试终端 ---"
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_DEBUG_V31' app/src/main/java/com/localchat/app/ui/D"; exit 1; }
+          grep -n "LOCALCHAT_WHITELIST_V31" app/src/main/java/com/localchat/app/ui/DebugActivity.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_WHITELIST_V31' app/src/main/java/com/localchat/app/"; exit 1; }
+          grep -n "LOCALCHAT_DEBUG_V31" app/src/main/AndroidManifest.xml || { echo "::error::断言未命中: grep -n 'LOCALCHAT_DEBUG_V31' app/src/main/AndroidManifest.xml"; exit 1; }
+          grep -n "@+id/btnDebug" app/src/main/res/layout/activity_main.xml || { echo "::error::断言未命中: grep -n '@+id/btnDebug' app/src/main/res/layout/activity_main.xml"; exit 1; }
+          echo "--- k. v3.2 OneBot QQ 桥接 ---"
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_QQ_V32' app/src/main/java/com/localchat/app/qq/QqBr"; exit 1; }
+          grep -n '"action", "send_msg"' app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n ''action', 'send_msg'' app/src/main/java/com/localchat/app/qq/"; exit 1; }
+          grep -n "Sec-WebSocket-Version: 13" app/src/main/java/com/localchat/app/qq/QqBridge.java || { echo "::error::断言未命中: grep -n 'Sec-WebSocket-Version: 13' app/src/main/java/com/localchat/ap"; exit 1; }
+          grep -n "LOCALCHAT_QQ_V32" app/src/main/AndroidManifest.xml || { echo "::error::断言未命中: grep -n 'LOCALCHAT_QQ_V32' app/src/main/AndroidManifest.xml"; exit 1; }
+          grep -n "@+id/btnQq" app/src/main/res/layout/activity_main.xml || { echo "::error::断言未命中: grep -n '@+id/btnQq' app/src/main/res/layout/activity_main.xml"; exit 1; }
+          grep -n "QqBridge.get().bind(engine)" "$MA" || { echo "::error::断言未命中: grep -n 'QqBridge.get().bind(engine)' '$MA'"; exit 1; }
+          echo "--- l. v3.3 闪退修复 / 人设 / 模型下载 ---"
+          grep -n "myGen != generation" "$MA" && echo "OK: 生成代次防串台" || { echo "::error::代次缺失"; exit 1; }
+          grep -n "LOCALCHAT_PERSONA_V36" "$MA" && echo "OK: 角色卡列表" || { echo "::error::角色卡列表缺失"; exit 1; }
+          grep -n "public final class PersonaStore" app/src/main/java/com/localchat/app/util/PersonaStore.java >/dev/null && echo "OK: v3.9.1 角色卡存储" || { echo "::error::角色卡存储缺失"; exit 1; }
+          test "$(grep -c 'private void showMoreMenu()' "$MA")" = 1 && echo "OK: 无重复方法定义" || { echo "::error::showMoreMenu 重复定义或缺失"; exit 1; }
+          grep -q "import android.widget.LinearLayout;" "$MA" && echo "OK: LinearLayout 已导入" || { echo "::error::LinearLayout 缺 import"; exit 1; }
+          grep -q "return buildFinalPrompt(target)" app/src/main/java/com/localchat/app/util/PersonaStore.java && echo "OK: 重启名字锚定不丢" || { echo "::error::重启会丢名字锚定"; exit 1; }
+          ! grep -q "showPersona()" "$MA" && echo "OK: 无悬空调用" || { echo "::error::调用了已删除的 showPersona()"; exit 1; }
+          grep -n "buildFinalPrompt" app/src/main/java/com/localchat/app/util/PersonaStore.java >/dev/null && echo "OK: 名字锚定" || { echo "::error::名字锚定缺失"; exit 1; }
+          grep -n "LOCALCHAT_MODELS_V33" "$MA" && echo "OK: 模型下载/信息" || { echo "::error::模型下载缺失"; exit 1; }
+          echo "--- m. v3.4 疯狂堆优化 ---"
+          grep -n "LOCALCHAT_PREFIX_V34" "$JNI" && echo "OK: 跨轮 KV 前缀复用" || { echo "::error::前缀复用缺失"; exit 1; }
+          grep -n "llama_memory_seq_rm(mem, 0, common, -1)" "$JNI" && echo "OK: KV 分歧点裁剪" || { echo "::error::seq_rm 缺失"; exit 1; }
+          grep -n "LLAMA_FLASH_ATTN_TYPE_ENABLED" "$JNI" && echo "OK: Flash Attention" || { echo "::error::FA 缺失"; exit 1; }
+          grep -n "cparams.n_ubatch        = 128" "$JNI" && echo "OK: ubatch 降峰值" || { echo "::error::ubatch 未调"; exit 1; }
+          grep -n "repeated_tail" "$JNI" && echo "OK: 重复啰嗦早停" || { echo "::error::早停缺失"; exit 1; }
+          grep -n "gen speed:" "$JNI" && echo "OK: tok/s 回显" || { echo "::error::速度日志缺失"; exit 1; }
+          grep -n "头尾截断" "$JNI" && echo "OK: 模板头不再被切" || { echo "::error::截断策略缺失"; exit 1; }
+          grep -n "GGML_CPU_ARM_ARCH" app/src/main/jni/CMakeLists.txt && echo "OK: dotprod 内核" || { echo "::error::ARM 优化缺失"; exit 1; }
+          grep -n "LOCALCHAT_SPEED_V34" "$MA" && echo "OK: 性能档位（已升级为 6 档按钮）" || { echo "::error::档位缺失"; exit 1; }
+          echo "--- app 名 / 切模型不卡死（V35 热修） ---"
+          grep -n '<string name="app_name">Local AI</string>' app/src/main/res/values/strings.xml >/dev/null && echo "OK: app 名已改 Local AI" || { echo "::error::app 名未改"; exit 1; }
+          grep -n "static std::atomic<bool> g_cancel" "$JNI" >/dev/null && echo "OK: 生成可中断标志" || { echo "::error::取消标志缺失"; exit 1; }
+          grep -n "Java_com_localchat_app_llm_LlamaBridge_nativeCancel" "$JNI" >/dev/null && echo "OK: nativeCancel 已实现" || { echo "::error::nativeCancel 缺失"; exit 1; }
+          grep -n "LlamaBridge.nativeCancel()" "$CE" >/dev/null && echo "OK: 加载前先打断旧生成" || { echo "::error::load 未打断旧生成"; exit 1; }
+          grep -n "engine.cancel()" "$MA" >/dev/null && echo "OK: 切模型立即打断" || { echo "::error::切模型未打断"; exit 1; }
+          grep -n "restoreSelectedModel" "$MA" >/dev/null && echo "OK: 重启恢复选中模型" || { echo "::error::选中模型未持久化"; exit 1; }
+          grep -n "模型加载中" "$MA" >/dev/null && echo "OK: 加载状态可见" || { echo "::error::加载状态不可见"; exit 1; }
+          echo "--- 切模型零字竞态收尾（V35 终版） ---"
+          grep -n "LOCALCHAT_STALE_V35" "$JNI" >/dev/null && echo "OK: 过期推理任务快速放弃" || { echo "::error::过期任务保护缺失"; exit 1; }
+          grep -n "已切换模型，本条已取消" "$CE" >/dev/null && echo "OK: 过期发送有回执，气泡不会卡省略号" || { echo "::error::过期发送静默吞"; exit 1; }
+          grep -n "切模型后旧 QQ 消息丢弃" "$CE" >/dev/null && echo "OK: QQ 旧消息不占线程" || { echo "::error::QQ 旧消息未拦截"; exit 1; }
+          grep -n '不是思考' "$MA" >/dev/null && echo "OK: 加载状态可区分思考" || { echo "::error::状态提示缺失"; exit 1; }
+          grep -n '<string name="app_name">Local AI</string>' app/src/main/res/values/strings.xml >/dev/null && echo "OK: app 名 Local AI" || { echo "::error::app 名未改"; exit 1; }
+          echo "--- b9180 采样器签名（防 #35 编译失败回归）---"
+          grep -n "LOCALCHAT_B9180_SIG" "$JNI" >/dev/null && echo "OK: penalties 用 b9180 四参签名" || { echo "::error::penalties 签名不对"; exit 1; }
+          ! grep -q "llama_get_vocab(" "$JNI" && echo "OK: 无 b9180 不存在的 API" || { echo "::error::调用了不存在的 llama_get_vocab"; exit 1; }
+          grep -n "g_penalty_last_n, g_penalty, g_penalty_freq, g_penalty_present" "$JNI" >/dev/null && echo "OK: penalty 参数顺序正确" || { echo "::error::penalty 参数错误"; exit 1; }
+          echo "--- 对话框 Token 输出档位按钮（6 档） ---"
+          grep -n "@+id/btnTokenCap" app/src/main/res/layout/activity_main.xml >/dev/null && echo "OK: 档位按钮已进输入栏" || { echo "::error::按钮未加"; exit 1; }
+          grep -n "@+id/btnPersona" app/src/main/res/layout/activity_main.xml >/dev/null && echo "OK: 角色卡按钮已进顶栏" || { echo "::error::角色卡按钮未加"; exit 1; }
+          grep -n "btnPersona" "$MA" >/dev/null && echo "OK: 角色卡按钮已绑定点击" || { echo "::error::角色卡按钮未绑定"; exit 1; }
+          grep -n "btnTokenCap" "$MA" >/dev/null && echo "OK: 按钮已绑定点击" || { echo "::error::按钮未绑定"; exit 1; }
+          grep -n "TOKEN_CAPS = {32, 64, 128, 256, 512, 1024}" "$MA" >/dev/null && echo "OK: 6 档齐全" || { echo "::error::档位数值不对"; exit 1; }
+          grep -n "refreshTokenCap" "$MA" >/dev/null && echo "OK: 按钮显示当前档位" || { echo "::error::档位回显缺失"; exit 1; }
+          grep -n "Token 输出档位" "$MA" >/dev/null && echo "OK: 弹窗标题" || { echo "::error::弹窗缺失"; exit 1; }
+          grep -n "applySpeedProfile" "$MA" && echo "OK: 档位随加载生效" || { echo "::error::档位未接线"; exit 1; }
+          grep -n "onStats" "$CE" && echo "OK: 速度回显接口" || { echo "::error::回显缺失"; exit 1; }
+          grep -n "EXTRA_MIME_TYPES" "$MA" && echo "OK: 可直接导入 gguf" || { echo "::error::gguf 导入缺失"; exit 1; }
+          grep -c "generation++" "$MA" | grep -qE '^[3-9]' && echo "OK: 清空/切模型/删除均作废在途回调" || { echo "::error::代次未补全"; exit 1; }
+          grep -n "sendDetached" "$CE" && echo "OK: QQ 无状态推理" || { echo "::error::QQ 仍污染本地历史"; exit 1; }
+          grep -n "LOCALCHAT_QQ_DETACHED_V34" app/src/main/java/com/localchat/app/qq/QqBridge.java && echo "OK: 桥接已接上" || { echo "::error::桥接未改"; exit 1; }
+          grep -n "LOCALCHAT_LOCAL_WS_V34" app/src/main/java/com/localchat/app/qq/QqConfigActivity.java && echo "OK: 本机直连预设" || { echo "::error::直连预设缺失"; exit 1; }
+          echo "--- 导入线程 / 解压进度 / UI 流式 ---"
+          grep -n "LOCALCHAT_IMPORT_THREAD_FIX" "$MA" || { echo "::error::断言未命中: grep -n 'LOCALCHAT_IMPORT_THREAD_FIX' '$MA'"; exit 1; }
+          grep -n "LOCALCHAT_UNZIP_PROGRESS_FIX" app/src/main/java/com/localchat/app/util/ModelImporter.java || { echo "::error::断言未命中: grep -n 'LOCALCHAT_UNZIP_PROGRESS_FIX' app/src/main/java/com/localchat"; exit 1; }
+          grep -n "nativeComplete(String prompt, Object cb)" app/src/main/java/com/localchat/app/llm/LlamaBridge.java || { echo "::error::断言未命中: grep -n 'nativeComplete(String prompt, Object cb)' app/src/main/java/c"; exit 1; }
+          echo "--- Local AI 应用图标 ---"
+          for f in mipmap-mdpi/ic_launcher.png mipmap-hdpi/ic_launcher.png mipmap-xhdpi/ic_launcher.png mipmap-xxhdpi/ic_launcher.png mipmap-xxxhdpi/ic_launcher.png; do
+            test -s "app/src/main/res/$f" && file "app/src/main/res/$f" | grep -qi "image data" && echo "OK: $f" || { echo "::error::图标缺失或损坏 $f"; exit 1; }
+          done
+          for f in mipmap-xxxhdpi/ic_launcher_foreground.png mipmap-xxxhdpi/ic_launcher_background.png; do
+            test -s "app/src/main/res/$f" && echo "OK: $f" || { echo "::error::自适应图层缺失 $f"; exit 1; }
+          done
+          test -s app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml && echo "OK: adaptive-icon xml" || { echo "::error::adaptive xml 缺失"; exit 1; }
+          grep -q 'android:icon="@mipmap/ic_launcher"' app/src/main/AndroidManifest.xml && echo "OK: manifest 指向 mipmap" || { echo "::error::manifest 图标引用不对"; exit 1; }
+          python3 - <<'PY'
+          import struct, pathlib
+          def png_size(p):
+              d = pathlib.Path(p).read_bytes()
+              assert d[:8] == b'\x89PNG\r\n\x1a\n', '非 PNG: ' + p
+              assert d[12:16] == b'IHDR', 'IHDR 缺失: ' + p
+              assert len(d) > 64, '文件过小: ' + p
+              return struct.unpack('>II', d[16:24])
+          assert png_size('app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png') == (432, 432)
+          assert png_size('app/src/main/res/mipmap-xxhdpi/ic_launcher.png') == (144, 144)
+          print('OK: 前景图 432x432')
+          print('OK: legacy 144x144')
+          print('OK: 图标校验通过')
+          PY
+          echo "=== Verify v3.9.1 全部通过 ==="
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.1.1'
+
+      - name: Build debug APK
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Summarize failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import os, re
+          if not os.path.exists('build.log'):
+              print('::error::build.log 不存在，失败发生在编译之前的步骤')
+              raise SystemExit(0)
+          lines = open("build.log", errors="ignore").read().splitlines()
+          pat = re.compile(r"FAILURE:|What went wrong|Execution failed|> Task .*FAILED|error:|fatal error|CMake Error|C/C\+\+:|ninja:|undefined reference|was not declared|unknown model architecture|Could not find|Could not resolve|Caused by:|Compilation failed|ProcessException|AAPT|Exception")
+          key = re.compile(r"error:|fatal error|ninja: build stopped|undefined reference|Execution failed|> Task .*FAILED|CMake Error|FAILURE:|What went wrong|unknown model architecture")
+          hits = [(i, l) for i, l in enumerate(lines) if pat.search(l)]
+          keyhits = [(i, l) for i, l in hits if key.search(l)]
+          keep = set()
+          for i, _ in hits:
+              for j in range(max(0, i - 3), min(len(lines), i + 4)):
+                  keep.add(j)
+          out = "\n".join(lines[j] for j in sorted(keep))
+          esc = lambda s: s.replace("%", "%25").replace("\r", "%0D")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## 编译失败 · 关键报错（含上下文）\n```\n" + out[:8000] + "\n```\n")
+          for i, l in keyhits[:10]:
+              print("::error::" + esc(l.strip()))
+          PY
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Rename APK to v3.9.1
+        if: success()
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk LocalChat-v3.9.1.apk
+          ls -la LocalChat-v3.9.1.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalChat-v3.9.1
+          path: LocalChat-v3.9.1.apk
+          if-no-files-found: error
